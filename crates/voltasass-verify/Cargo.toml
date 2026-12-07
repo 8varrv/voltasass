@@ -1,0 +1,8 @@
+[package]
+name = "voltasass-verify"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+voltasass-core = { path = "../voltasass-core" }
+voltasass-pack = { path = "../voltasass-pack" }

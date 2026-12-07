@@ -1,0 +1,11 @@
+[package]
+name = "voltasass-toolchain"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+voltasass-core = { path = "../voltasass-core" }
+
+[features]
+# Integration test only. Requires an NVIDIA driver and an SM70 device on Windows.
+v100-tests = []

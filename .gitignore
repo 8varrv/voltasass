@@ -1,0 +1,30 @@
+# Build artifacts
+/target/
+/target-*/
+**/target/
+**/target-*/
+
+# Model weights, caches, and large binary artifacts
+/models/
+*.gguf
+*.safetensors
+*.vpack
+*.bin
+*.pt
+*.pth
+*.onnx
+*.zip
+*.cubin
+*.ptx
+*.log
+*.csv
+
+# External extracted review bundle and local benchmark results
+/results/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/

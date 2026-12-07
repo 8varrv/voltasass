@@ -1,0 +1,15 @@
+[package]
+name = "voltasass-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+voltasass-core = { path = "../voltasass-core" }
+voltasass-toolchain = { path = "../voltasass-toolchain" }
+voltasass-pack = { path = "../voltasass-pack" }
+voltasass-gguf = { path = "../voltasass-gguf" }
+voltasass-runtime = { path = "../voltasass-runtime" }
+voltasass-verify = { path = "../voltasass-verify" }
+voltasass-kernels-gemm = { path = "../voltasass-kernels-gemm" }
+voltasass-kernels-ops = { path = "../voltasass-kernels-ops" }
+voltasass-kernels-attn = { path = "../voltasass-kernels-attn" }

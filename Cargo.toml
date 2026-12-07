@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/voltasass-core",
+    "crates/voltasass-toolchain",
+    "crates/voltasass-pack",
+    "crates/voltasass-verify",
+    "crates/voltasass-runtime",
+    "crates/voltasass-poc",
+    "crates/voltasass-kernels-gemm",
+    "crates/voltasass-kernels-ops",
+    "crates/voltasass-bench",
+    "crates/voltasass-kernels-attn",
+    "crates/voltasass-kernels-hmma",
+    "crates/voltasass-engine",
+    "crates/voltasass-server",
+    "crates/voltasass-gguf",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"

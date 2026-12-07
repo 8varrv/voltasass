@@ -1,0 +1,357 @@
+//! Live Qwen3-8B-shape decoder benchmark.
+use std::{error::Error, fmt::Write, path::Path};
+use voltasass_engine::{
+    fixture::{four_steps, signal, weights, QWEN},
+    *,
+};
+use voltasass_runtime::{CudaDriver, CudaTimer, RuntimeError};
+
+const WARMUP: usize = 5;
+const SAMPLES: usize = 21;
+fn median(mut x: [f64; SAMPLES]) -> f64 {
+    x.sort_unstable_by(f64::total_cmp);
+    x[SAMPLES / 2]
+}
+struct ResultRow {
+    stages: [f64; 12],
+    total: f64,
+    chain: f64,
+}
+fn sweep(
+    e: &DecodeEngine,
+    weights: &[PackedLayerWeights],
+    seq: usize,
+) -> Result<ResultRow, RuntimeError> {
+    let c = QWEN;
+    let mut layers = Vec::new();
+    for (j, w) in weights.iter().enumerate() {
+        let mut l = e.layer(c, w, seq)?;
+        l.set_cache(
+            &signal(seq * c.kv_width(), 13 + j as u64),
+            &signal(seq * c.kv_width(), 29 + j as u64),
+            seq - 1,
+        )?;
+        layers.push(l);
+    }
+    let input = signal(c.hidden_size, 19);
+    let mut x = e.hidden(&input)?;
+    let pos = seq - 1;
+    let mut total = [0.; SAMPLES];
+    let mut chain = [0.; SAMPLES];
+    let mut stages = [[0.; SAMPLES]; 12];
+    for rep in 0..WARMUP + SAMPLES {
+        x.upload(&input)?;
+        let t = CudaTimer::start(e.stream())?;
+        for layer in &mut layers {
+            forward_decode_layer(layer, &mut x, pos)?;
+        }
+        let chain_us = f64::from(t.elapsed_ms()?) * 1000.;
+        x.upload(&input)?;
+        let t = CudaTimer::start(e.stream())?;
+        forward_decode_layer(&mut layers[0], &mut x, pos)?;
+        let total_us = f64::from(t.elapsed_ms()?) * 1000.;
+        x.upload(&input)?;
+        let detail = profile_decode_layer(&mut layers[0], &mut x, pos)?;
+        if let Some(j) = rep.checked_sub(WARMUP) {
+            total[j] = total_us;
+            chain[j] = chain_us;
+            for (dst, us) in stages.iter_mut().zip(detail) {
+                dst[j] = us;
+            }
+        }
+    }
+    // Check that both the composed and single-layer paths produce finite vectors.
+    assert!(x.download()?.iter().all(|v| v.is_finite()));
+    x.upload(&input)?;
+    for layer in &mut layers {
+        forward_decode_layer(layer, &mut x, pos)?;
+    }
+    assert!(x.download()?.iter().all(|v| v.is_finite()));
+    Ok(ResultRow {
+        stages: stages.map(median),
+        total: median(total),
+        chain: median(chain),
+    })
+}
+fn main() -> Result<(), Box<dyn Error>> {
+    let mut layers = 2;
+    let mut save = false;
+    let mut gguf = None;
+    let mut options = DecodeOptions::default();
+    let (mut save_cache, mut load_cache) = (None, None);
+    let mut sampler = sampling::Sampler::default();
+    let (mut model_dir, mut prompt, mut count) =
+        (None, "The capital of France is".to_string(), 32usize);
+    let mut spec_type = "none".to_string();
+    let mut print_ids = false;
+    let mut adaptive = false;
+    let mut spec_draft_tokens = 4usize;
+    let mut ngram_min = 2usize;
+    let mut ngram_max = 5usize;
+    let (mut draft_model_dir, mut draft_vpack_dir) = (None, None);
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--gguf"=>gguf=Some(std::path::PathBuf::from(args.next().ok_or("missing GGUF path")?)),
+            "--model"=>model_dir=Some(std::path::PathBuf::from(args.next().ok_or("missing model directory")?)),
+            "--prompt"=>prompt=args.next().ok_or("missing prompt")?,
+            "--max-tokens"=>count=args.next().ok_or("missing token count")?.parse()?,
+            "--graph"=>options.graph=true,
+            "--temperature"=>sampler.temperature=args.next().ok_or("missing temperature")?.parse()?,
+            "--top-k"=>sampler.top_k=args.next().ok_or("missing top-k")?.parse()?,
+            "--top-p"=>sampler.top_p=args.next().ok_or("missing top-p")?.parse()?,
+            "--seed"=>sampler.seed=args.next().ok_or("missing seed")?.parse()?,
+            "--save-vpack"=>save_cache=Some(std::path::PathBuf::from(args.next().ok_or("missing cache directory")?)),
+            "--load-vpack"=>load_cache=Some(std::path::PathBuf::from(args.next().ok_or("missing cache directory")?)),
+            "--kv-format"=>options.kv_format=match args.next().as_deref(){Some("fp32")=>KvFormat::Fp32,Some("fp16")=>KvFormat::Fp16,Some("int8")=>KvFormat::Int8,_=>return Err("expected --kv-format fp32|fp16|int8".into())},
+            "--print-token-ids"=>print_ids=true,
+            "--spec-adaptive"=>adaptive=true,
+            "--spec-type"=>spec_type=args.next().ok_or("missing spec type")?,
+            "--spec-draft-tokens"=>spec_draft_tokens=args.next().ok_or("missing spec draft tokens")?.parse()?,
+            "--ngram-min"=>ngram_min=args.next().ok_or("missing ngram min")?.parse()?,
+            "--ngram-max"=>ngram_max=args.next().ok_or("missing ngram max")?.parse()?,
+            "--draft-model"=>draft_model_dir=Some(std::path::PathBuf::from(args.next().ok_or("missing draft model directory")?)),
+            "--draft-vpack"=>draft_vpack_dir=Some(std::path::PathBuf::from(args.next().ok_or("missing draft vpack directory")?)),
+            "--layers" => {
+                layers = args.next().ok_or("missing number of layers")?.parse()?;
+                if layers == 0 {
+                    return Err("expected at least one layer".into());
+                }
+            }
+            "--write-results" => save = true,
+            _ => return Err("usage: voltasass-engine (--gguf FILE [--save-vpack DIR | --load-vpack DIR] | --model DIR [--save-vpack DIR] | --load-vpack DIR) [--prompt TEXT] [--max-tokens N] [--kv-format fp32|fp16|int8] [--graph] [--temperature T] [--top-k K] [--top-p P] [--seed U64] [--spec-type none|ngram|draft|mtp] [--spec-draft-tokens K] [--spec-adaptive] [--print-token-ids] [--ngram-min N] [--ngram-max N] [--draft-model DIR | --draft-vpack DIR] | [--layers N] [--write-results]".into()),
+        }
+    }
+    if adaptive && spec_type == "none" { spec_type = "ngram".into(); }
+    if adaptive && spec_draft_tokens == 0 { return Err("adaptive draft maximum must be positive".into()); }
+    let spec_method = match spec_type.as_str() {
+        "none" => SpeculativeMethod::None,
+        "ngram" => SpeculativeMethod::Ngram {
+            min_n: ngram_min,
+            max_n: ngram_max,
+            draft_tokens: spec_draft_tokens,
+        },
+        "draft" => SpeculativeMethod::DraftModel {
+            draft_tokens: spec_draft_tokens,
+        },
+        "mtp" => SpeculativeMethod::Mtp {
+            draft_tokens: spec_draft_tokens,
+        },
+        _ => return Err("expected --spec-type none|ngram|draft|mtp".into()),
+    };
+    if draft_model_dir.is_some() && draft_vpack_dir.is_some() {
+        return Err("use either --draft-model DIR or --draft-vpack DIR, not both".into());
+    }
+    let driver = CudaDriver::load()?;
+    let dev = driver.find_sm70_device()?;
+    sampler.validate()?;
+    if let Some(path) = gguf {
+        if model_dir.is_some() || sampler.temperature != 0.
+            || options.kv_format != KvFormat::Fp32 || draft_model_dir.is_some()
+            || draft_vpack_dir.is_some() || !matches!(spec_method, SpeculativeMethod::None | SpeculativeMethod::Ngram { .. })
+        {
+            return Err("--gguf supports FP32 KV and greedy or n-gram decoding".into());
+        }
+        if prompt.is_empty() || count == 0 {
+            return Err("expected a nonempty prompt and positive token count".into());
+        }
+        let start = std::time::Instant::now();
+        let ids = tokenizer::Tokenizer::from_gguf(&voltasass_gguf::reader::Gguf::open(&path)?)?
+            .encode(&prompt);
+        let capacity = ids.len().checked_add(count - 1)
+            .filter(|&n| !ids.is_empty() && n <= 262144)
+            .ok_or("hybrid request exceeds token capacity or has an empty tokenized prompt")?;
+        let mut model = hybrid::HybridModel::load_cached(
+            &path, driver.retain_primary(dev.ordinal)?, capacity,
+            save_cache.as_deref(), load_cache.as_deref(),
+        )?;
+        model.set_graph(options.graph);
+        let load = start.elapsed();
+        let r = model.generate(&ids, count, spec_method, adaptive, false)?;
+        println!("{prompt}{}", model.tokenizer.decode(&r.tokens)?);
+        if print_ids {
+            println!("ids={:?}", r.tokens);
+        }
+        let rate = (count > 1).then(|| (count - 1) as f64 / r.decode.as_secs_f64());
+        println!("load_s={:.3} resident_bytes={} ttft_ms={:.2} decode_tok_s={} proposed={} accepted={} rollbacks={}",
+            load.as_secs_f64(), model.resident_bytes, r.ttft.as_secs_f64() * 1000.,
+            rate.map_or_else(|| "n/a".into(), |v| format!("{v:.3}")),
+            r.proposed, r.accepted, r.rollbacks);
+        return Ok(());
+    }
+    if load_cache.is_some() && (model_dir.is_some() || save_cache.is_some())
+        || save_cache.is_some() && model_dir.is_none()
+    {
+        return Err("use --model DIR [--save-vpack DIR] or --load-vpack DIR".into());
+    }
+    if let Some(dir) = model_dir.or(load_cache.clone()) {
+        let tok = if load_cache.is_some() {
+            vpack_cache::load_tokenizer(&dir)?
+        } else {
+            tokenizer::Tokenizer::load(dir.join("tokenizer.json"))?
+        };
+        let ids = tok.encode(&prompt);
+        if count == 0 || ids.is_empty() {
+            return Err("expected prompt and positive generation length".into());
+        }
+        let capacity = ids.len().checked_add(count - 1).ok_or("context overflow")?;
+        let ctx = driver.retain_primary(dev.ordinal)?;
+        let start = std::time::Instant::now();
+        let mut model = if load_cache.is_some() {
+            vpack_cache::load(&dir, capacity, ctx.clone(), options)?
+        } else {
+            let (cfg, rotary) = QwenConfig::from_json_with_rotary_dim(dir.join("config.json"), capacity)?;
+            load_model_with_rotary_dim(&dir, cfg, ctx.clone(), options, rotary)?
+        };
+        let load_ms = start.elapsed().as_secs_f64() * 1000.;
+        if let Some(path) = save_cache {
+            vpack_cache::save(
+                &model,
+                &path,
+                Some(&dir.join("tokenizer.json")),
+                QwenModel::position_limit(dir.join("config.json"))?,
+            )?;
+        }
+        let mut draft_model = if let Some(d_vpack) = draft_vpack_dir {
+            Some(vpack_cache::load(&d_vpack, capacity, ctx.clone(), options)?)
+        } else if let Some(d_dir) = draft_model_dir {
+            let (cfg, rotary) = QwenConfig::from_json_with_rotary_dim(d_dir.join("config.json"), capacity)?;
+            Some(load_model_with_rotary_dim(&d_dir, cfg, ctx.clone(), options, rotary)?)
+        } else {
+            None
+        };
+        let kv = match options.kv_format {
+            KvFormat::Fp32 => "fp32",
+            KvFormat::Fp16 => "fp16",
+            KvFormat::Int8 => "int8",
+        };
+        if spec_method != SpeculativeMethod::None {
+            let mut controller = adaptive.then(|| speculative::AdaptiveDraftController::new(spec_draft_tokens));
+            let res = speculative::generate_speculative_with_controller(
+                &mut model,
+                draft_model.as_mut(),
+                &ids,
+                count,
+                spec_method,
+                sampler,
+                controller.as_mut(),
+            )?;
+            if print_ids { println!("ids={:?}", res.tokens); }
+            println!("{prompt}{}", tok.decode(&res.tokens)?);
+            let ttft = res.ttft.as_secs_f64();
+            let decode = if count == 1 {
+                "null".to_owned()
+            } else {
+                format!("{:.3}", res.stats.decode_tok_s)
+            };
+            let vram = model.resident_bytes()
+                + draft_model.as_ref().map_or(0, QwenModel::resident_bytes);
+            println!(
+                r#"{{"gate":"E","prompt_tokens":{},"generated_tokens":{count},"ttft_ms":{:.3},"prefill_tok_s":{:.3},"decode_tok_s":{decode},"vram_bytes":{vram},"kv_format":"{kv}","graph_enabled":{},"load_ms":{load_ms:.3},"spec_type":"{spec_type}","spec_draft_tokens":{},"spec_accepted_tokens":{},"spec_verify_steps":{},"spec_acceptance_rate":{:.4},"spec_avg_tokens_per_step":{:.3}}}"#,
+                ids.len(),
+                ttft * 1000.,
+                ids.len() as f64 / ttft,
+                options.graph,
+                res.stats.draft_tokens,
+                res.stats.accepted_tokens,
+                res.stats.verify_steps,
+                res.stats.acceptance_rate,
+                res.stats.avg_tokens_per_step,
+            );
+            return Ok(());
+        }
+        let tokens = ids
+            .iter()
+            .copied()
+            .map(u32::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        let start = std::time::Instant::now();
+        let first = if sampler.temperature == 0. {
+            model.prefill_tokens(&tokens)? as usize
+        } else {
+            sampler.sample(&model.prefill_logits(&tokens)?)?
+        };
+        let ttft = start.elapsed().as_secs_f64();
+        let mut out = vec![first];
+        let start = std::time::Instant::now();
+        for pos in ids.len()..capacity {
+            let id = *out.last().unwrap();
+            out.push(if sampler.temperature == 0. {
+                model.forward_greedy(id, pos)?
+            } else {
+                sampler.sample(&model.forward_token(id, pos)?)?
+            });
+        }
+        let time = start.elapsed();
+        if print_ids { println!("ids={out:?}"); }
+        println!("{prompt}{}", tok.decode(&out)?);
+        let decode = if count == 1 {
+            "null".to_owned()
+        } else {
+            format!("{:.3}", (count - 1) as f64 / time.as_secs_f64())
+        };
+        println!(
+            r#"{{"gate":"E","prompt_tokens":{},"generated_tokens":{count},"ttft_ms":{:.3},"prefill_tok_s":{:.3},"decode_tok_s":{decode},"vram_bytes":{},"kv_format":"{kv}","graph_enabled":{},"load_ms":{load_ms:.3}}}"#,
+            ids.len(),
+            ttft * 1000.,
+            ids.len() as f64 / ttft,
+            model.resident_bytes(),
+            options.graph
+        );
+        return Ok(());
+    }
+    let e = DecodeEngine::new(driver.retain_primary(dev.ordinal)?)?;
+    let mut text = String::new();
+    writeln!(text,"# Native SM70 decoder — live V100 results\n\nDevice: {} (SM {}.{}, driver API version {}). CUDA Driver API and workspace-emitted SASS CUBINs only.",dev.name,dev.sm_major,dev.sm_minor,driver.version()?)?;
+    writeln!(text,"\n## Four consecutive decode steps\n\nH=512, I=1024, Hq=8, Hkv=2, D=64. Each side feeds its own output into its next step and keeps its own KV history. Reference: FP64 using the same packed codes and FP16 scales.\n\n| Position | Relative L2 | Max absolute | RMS error | Non-finite |\n|---:|---:|---:|---:|---:|")?;
+    for (pos, r) in four_steps(&e)?.iter().enumerate() {
+        writeln!(
+            text,
+            "| {pos} | {:.16e} | {:.16e} | {:.16e} | {} |",
+            r.l2_rel, r.max_abs, r.rms, r.non_finite_count
+        )?;
+        if r.non_finite_count != 0 || !(r.l2_rel <= 5e-4) {
+            return Err("FP64 reference comparison failed".into());
+        }
+    }
+    let weights: Vec<_> = (0..layers).map(|j| weights(QWEN, 71 + j as u64)).collect();
+    let a = sweep(&e, &weights, 128)?;
+    let b = sweep(&e, &weights, 4096)?;
+    writeln!(text,"\n## Qwen3-8B layer shape\n\nH=4096, I=12288, Hq=32, Hkv=8, D=128. Deterministic synthetic G128 QPN weights, nonuniform norm weights and populated FP32 KV caches. S includes the newly appended token. Both benchmarks use 32-way Split-KV (stage 1 plus merge) at full capacity. During generation the same two kernels use the capacity as physical head stride and the live prefix as the split extent.")?;
+    writeln!(text,"\nMedian of {SAMPLES} same-stream CUDA-event samples after {WARMUP} warmups. Stage events synchronize individually. Total layer and chained layers are independently timed without intermediate fences; stage medians need not sum to the total. Input reset, cache initialization, packing and uploads are outside the events.\n\n| Stage | S=128 (µs) | S=4096 (µs) | 36 × S=128 (ms) | 36 × S=4096 (ms) |\n|---|---:|---:|---:|---:|")?;
+    for ((name, x), y) in STAGES
+        .into_iter()
+        .chain(["**Total layer**"])
+        .zip(a.stages.into_iter().chain([a.total]))
+        .zip(b.stages.into_iter().chain([b.total]))
+    {
+        writeln!(
+            text,
+            "| {name} | {x:.3} | {y:.3} | {:.4} | {:.4} |",
+            x * 0.036,
+            y * 0.036
+        )?;
+    }
+    writeln!(text,"\n**Measured {layers}-layer chain:** {:.3} µs (S=128), {:.3} µs (S=4096), with separate resident weights and caches, and a shared in-place hidden vector. The 36-layer columns above are linear extrapolations, excluding embeddings, final norm, LM head and sampling.",a.chain,b.chain)?;
+    writeln!(text,"\nAgainst the Wave 4 S=4096 unsplit result (2832.384 µs/layer), the measured layer speedup is {:.2}×. A 36-layer decoder-only extrapolation is {:.2} ms/token ({:.1} tokens/s).",2832.384/b.total,0.036*b.total,1e6/(36.*b.total))?;
+    writeln!(text,"\nReproduce in PowerShell from the workspace root:\n\n```powershell\n$env:CARGO_TARGET_DIR = 'D:\\SASS\\target-engine-w5'\ncargo test --release -p voltasass-engine -- --nocapture\ncargo run --release -p voltasass-engine -- --layers {layers}\n```")?;
+    if save {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("V100-results.md");
+        // The independently run test suite owns the verification section.
+        let mut report = text.clone();
+        let marker = "\n## Safetensors model verification";
+        match std::fs::read_to_string(&path) {
+            Ok(previous) => {
+                if let Some((_, section)) = previous.split_once(marker) {
+                    report.push_str(marker);
+                    report.push_str(section);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        std::fs::write(path, report)?;
+    }
+    print!("{text}");
+    Ok(())
+}

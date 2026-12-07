@@ -1,0 +1,9 @@
+[package]
+name = "voltasass-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+voltasass-core = { path = "../voltasass-core" }
+voltasass-runtime = { path = "../voltasass-runtime" }
+voltasass-engine = { path = "../voltasass-engine" }

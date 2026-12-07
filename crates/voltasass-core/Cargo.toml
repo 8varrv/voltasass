@@ -1,0 +1,6 @@
+[package]
+name = "voltasass-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

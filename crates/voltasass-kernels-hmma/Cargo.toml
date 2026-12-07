@@ -1,0 +1,11 @@
+[package]
+name = "voltasass-kernels-hmma"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+voltasass-core = { path = "../voltasass-core" }
+voltasass-toolchain = { path = "../voltasass-toolchain" }
+voltasass-pack = { path = "../voltasass-pack" }
+voltasass-runtime = { path = "../voltasass-runtime" }
+voltasass-verify = { path = "../voltasass-verify" }
