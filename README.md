@@ -6,6 +6,7 @@ VoltaSASS is a pure-Rust inference engine that runs native SM70 machine code on 
 |---|---|
 | Dense Transformers | Qwen3, Qwen2.5, Llama-3 and Mistral configurations. Load a single or sharded Safetensors checkpoint or a dense `vpack` cache. The measured Qwen3 graph path uses paged FP16 KV. [Model loader](crates/voltasass-engine/src/model.rs) |
 | Hybrid GDN + full attention | The `qwen35` GGUF runner executes the Qwen3.8-27B trunk with FP32 KV. The reader handles quantized tensor types including IQ4_XS, Q4_K, Q5_K, Q6_K and Q8_0. The measured IQ4_XS checkpoint mixes IQ4_XS, Q5_K, Q6_K and F32 tensors. [GGUF formats](crates/voltasass-gguf/src/dequant.rs) · [Checkpoint mapping](crates/voltasass-engine/Qwen38-27B-V100-results.md#checkpoint-mapping) |
+| Hybrid MoE + N-gram (PLE) | The `qwen4exp` GGUF runner executes Qwen4-35B-A3B (40 layers: 30 GDN + 10 QSA, 256→Top-8 MoE + shared expert, 4-stream Hyper-Connections, and a 11.52 GB host-resident `IQ4_NL` N-gram lexical table with ~7.4 µs/token lookup). [Qwen4 engine](crates/voltasass-engine/src/qwen4.rs) · [MoE kernels](crates/voltasass-kernels-gemm/src/moe.rs) |
 
 The engine CLI serves both model paths. The dense-model HTTP server supports OpenAI-compatible completions and chat completions over HTTP/1.1 with keep-alive and SSE streaming. For embedding the low-level runtime, the C17 ABI exposes contexts, weights, plans and asynchronous execution. [Server](crates/voltasass-server/src) · [C header](include/voltasass.h)
 
@@ -19,6 +20,8 @@ Wave 29 / High-Level Loops 1–2 measured single-request release inference on a 
 | Qwen3-8B · capital | v1 vpack / FP16 | 5,245.988 / 5,266.596 | 6,412,581,152 | 147.449 | **160.816** | 64/64 |
 | Qwen3.8-27B IQ4_XS · capital | GGUF / FP32 | 17,646 shared | 18,657,050,624 | 50.515 | **52.921** | 32/32 |
 | Same hybrid · GPU explanation | Same load | 17,646 shared | 18,657,050,624 | 50.518 | **52.897** | 48/48 |
+| Qwen4-35B-A3B IQ4_XS · capital | GGUF / FP32 + Host PLE | 45,852 shared | 18,582,994,944 (+11.52 GB host) | 99.933 | **118.851** | 32/32 |
+| Same MoE · GPU explanation | Same load | 45,852 shared | 18,582,994,944 (+11.52 GB host) | 99.798 | **118.856** | 48/48 |
 
 Rates cover decode after the first token. On the two hybrid prompts, greedy, graph, adaptive and profile each reproduced all 80 archived IDs. The previous Wave 25 graph measurements were 621.485, 157.799 and 52.854 tok/s on the capital prompt for 0.6B, 8B and 27B respectively.
 

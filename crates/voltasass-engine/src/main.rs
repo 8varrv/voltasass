@@ -156,11 +156,41 @@ fn main() -> Result<(), Box<dyn Error>> {
             return Err("expected a nonempty prompt and positive token count".into());
         }
         let start = std::time::Instant::now();
-        let ids = tokenizer::Tokenizer::from_gguf(&voltasass_gguf::reader::Gguf::open(&path)?)?
-            .encode(&prompt);
+        let metadata = voltasass_gguf::reader::Gguf::open(&path)?;
+        let ids = tokenizer::Tokenizer::from_gguf(&metadata)?.encode(&prompt);
         let capacity = ids.len().checked_add(count - 1)
             .filter(|&n| !ids.is_empty() && n <= 262144)
             .ok_or("hybrid request exceeds token capacity or has an empty tokenized prompt")?;
+        match metadata.metadata.get("general.architecture") {
+            Some(voltasass_gguf::reader::Value::String(arch)) if arch == "qwen4exp" => {
+                if !matches!(spec_method, SpeculativeMethod::None)
+                    || save_cache.is_some()
+                    || load_cache.is_some()
+                {
+                    return Err("qwen4exp supports greedy GGUF decoding".into());
+                }
+                drop(metadata);
+                let mut model = qwen4::Qwen4Model::load(
+                    &path, driver.retain_primary(dev.ordinal)?, capacity,
+                )?;
+                model.set_graph(options.graph);
+                let load = start.elapsed();
+                let run = model.generate(&ids, count)?;
+                println!("{prompt}{}", model.tokenizer.decode(&run.tokens)?);
+                if print_ids {
+                    println!("ids={:?}", run.tokens);
+                }
+                let rate = (count > 1).then(|| (count - 1) as f64 / run.decode.as_secs_f64());
+                println!("load_s={:.3} resident_bytes={} host_ple_bytes={} ttft_ms={:.3} decode_tok_s={} graph_launches={}",
+                    load.as_secs_f64(), model.resident_bytes, model.host_ple_bytes,
+                    run.ttft.as_secs_f64() * 1000., rate.map_or_else(|| "n/a".into(), |v| format!("{v:.3}")),
+                    run.graph_launches);
+                return Ok(());
+            }
+            Some(voltasass_gguf::reader::Value::String(arch)) if arch == "qwen35" => {}
+            other => return Err(format!("unsupported GGUF architecture {other:?}").into()),
+        }
+        drop(metadata);
         let mut model = hybrid::HybridModel::load_cached(
             &path, driver.retain_primary(dev.ordinal)?, capacity,
             save_cache.as_deref(), load_cache.as_deref(),

@@ -28,7 +28,7 @@ fn address(c: &mut Code, p: u8, idx: u8, stride: u32) {
     c.op(imad_wide(p, idx, 2, p));
 }
 // The host launches exactly one thread per aligned 16-byte vector.
-pub(super) fn zero_state() -> Image {
+pub(crate) fn zero_state() -> Image {
     let mut m = manifest("qwen_zero_state", vec![P::ptr("state")]);
     m.max_threads_per_block = 128;
     let mut c = Code(vec![]);

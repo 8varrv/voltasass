@@ -838,6 +838,8 @@ pub(crate) fn swiglu_gem(e: &DecodeEngine, gu: &Matrix, x: u64, y: u64) -> R<()>
 }
 #[path = "prefill.rs"]
 pub(crate) mod prefill;
+#[path = "qwen4.rs"]
+pub mod qwen4;
 #[path = "hybrid.rs"]
 pub mod hybrid;
 #[path = "verify_batch.rs"]

@@ -31,3 +31,5 @@ pub use speculative::{
     generate_speculative, generate_speculative_with_controller, ngram_propose,
     AdaptiveDraftController, SpeculativeMethod, SpeculativeOutput, SpeculativeStats,
 };
+pub mod qwen4_ops;
+pub mod qwen4_loader;

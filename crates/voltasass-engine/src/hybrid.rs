@@ -15,7 +15,7 @@ use voltasass_kernels_gemm::{
     build_w4a16_qpn_k32_gemv_add_cubin, select_w4a16_qpn_k32_gemv_cubin, GemvLaunchConfig,
 };
 #[path = "hybrid_ops.rs"]
-mod ops;
+pub(super) mod ops;
 type ResultT<T> = gguf_loader::R<T>;
 const STATE: usize = 48 * 128 * 128;
 const REC: usize = STATE + 3 * 10240;

@@ -37,11 +37,12 @@ impl Tokenizer {
             return Err("missing token types".into());
         };
         if types.len() != tokens.len()
-            || t.bos_token_id != Some(248044)
+            || !matches!((g.metadata.get("tokenizer.ggml.pre"), t.bos_token_id),
+                (Some(Meta::String(pre)), bos) if pre == "qwen35" && bos == Some(248044)
+                    || pre == "qwen4" && bos.is_none())
             || t.eos_token_id != Some(248046)
-            || !matches!(g.metadata.get("tokenizer.ggml.pre"),Some(Meta::String(s)) if s=="qwen35")
         {
-            return Err("unsupported embedded Qwen35 tokenizer".into());
+            return Err("unsupported embedded Qwen tokenizer".into());
         }
         let mut vocab = std::collections::BTreeMap::new();
         let mut added = Vec::new();

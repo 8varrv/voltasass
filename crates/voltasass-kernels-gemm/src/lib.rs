@@ -1,6 +1,8 @@
 //! Native SM70 SASS W4A16 QPN GEMV / GEMM kernels.
 mod batched;
 mod kernel;
+mod moe;
+pub use moe::*;
 pub use batched::{
     build_w4a16_qpn_k32_hmma_cubin, run_w4a16_qpn_hmma_gemm,
     run_w4a16_qpn_hmma_small_m, run_w4a16_qpn_k32_hmma_gemm,
