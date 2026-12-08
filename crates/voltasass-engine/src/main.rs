@@ -85,7 +85,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut spec_type = "none".to_string();
     let mut print_ids = false;
     let mut adaptive = false;
-    let mut spec_draft_tokens = 4usize;
+    let mut spec_draft_tokens_opt: Option<usize> = None;
     let mut ngram_min = 2usize;
     let mut ngram_max = 5usize;
     let (mut draft_model_dir, mut draft_vpack_dir) = (None, None);
@@ -107,7 +107,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--print-token-ids"=>print_ids=true,
             "--spec-adaptive"=>adaptive=true,
             "--spec-type"=>spec_type=args.next().ok_or("missing spec type")?,
-            "--spec-draft-tokens"=>spec_draft_tokens=args.next().ok_or("missing spec draft tokens")?.parse()?,
+            "--spec-draft-tokens"=>spec_draft_tokens_opt=Some(args.next().ok_or("missing spec draft tokens")?.parse()?),
             "--ngram-min"=>ngram_min=args.next().ok_or("missing ngram min")?.parse()?,
             "--ngram-max"=>ngram_max=args.next().ok_or("missing ngram max")?.parse()?,
             "--draft-model"=>draft_model_dir=Some(std::path::PathBuf::from(args.next().ok_or("missing draft model directory")?)),
@@ -119,25 +119,33 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
             }
             "--write-results" => save = true,
-            _ => return Err("usage: voltasass-engine (--gguf FILE [--save-vpack DIR | --load-vpack DIR] | --model DIR [--save-vpack DIR] | --load-vpack DIR) [--prompt TEXT] [--max-tokens N] [--kv-format fp32|fp16|int8] [--graph] [--temperature T] [--top-k K] [--top-p P] [--seed U64] [--spec-type none|ngram|draft|mtp] [--spec-draft-tokens K] [--spec-adaptive] [--print-token-ids] [--ngram-min N] [--ngram-max N] [--draft-model DIR | --draft-vpack DIR] | [--layers N] [--write-results]".into()),
+            _ => return Err("usage: voltasass-engine (--gguf FILE [--save-vpack DIR | --load-vpack DIR] | --model DIR [--save-vpack DIR] | --load-vpack DIR) [--prompt TEXT] [--max-tokens N] [--kv-format fp32|fp16|int8] [--graph] [--temperature T] [--top-k K] [--top-p P] [--seed U64] [--spec-type none|ngram|draft|mtp|suffix|lookahead] [--spec-draft-tokens K] [--spec-adaptive] [--print-token-ids] [--ngram-min N] [--ngram-max N] [--draft-model DIR | --draft-vpack DIR] | [--layers N] [--write-results]".into()),
         }
     }
+    let spec_draft_tokens = spec_draft_tokens_opt.unwrap_or(4);
     if adaptive && spec_type == "none" { spec_type = "ngram".into(); }
     if adaptive && spec_draft_tokens == 0 { return Err("adaptive draft maximum must be positive".into()); }
-    let spec_method = match spec_type.as_str() {
-        "none" => SpeculativeMethod::None,
-        "ngram" => SpeculativeMethod::Ngram {
+    enum CliSpecMode {
+        Standard(SpeculativeMethod),
+        Suffix,
+        Lookahead,
+    }
+    let spec_mode = match spec_type.as_str() {
+        "none" => CliSpecMode::Standard(SpeculativeMethod::None),
+        "ngram" => CliSpecMode::Standard(SpeculativeMethod::Ngram {
             min_n: ngram_min,
             max_n: ngram_max,
             draft_tokens: spec_draft_tokens,
-        },
-        "draft" => SpeculativeMethod::DraftModel {
+        }),
+        "draft" => CliSpecMode::Standard(SpeculativeMethod::DraftModel {
             draft_tokens: spec_draft_tokens,
-        },
-        "mtp" => SpeculativeMethod::Mtp {
+        }),
+        "mtp" => CliSpecMode::Standard(SpeculativeMethod::Mtp {
             draft_tokens: spec_draft_tokens,
-        },
-        _ => return Err("expected --spec-type none|ngram|draft|mtp".into()),
+        }),
+        "suffix" => CliSpecMode::Suffix,
+        "lookahead" => CliSpecMode::Lookahead,
+        _ => return Err("expected --spec-type none|ngram|draft|mtp|suffix|lookahead".into()),
     };
     if draft_model_dir.is_some() && draft_vpack_dir.is_some() {
         return Err("use either --draft-model DIR or --draft-vpack DIR, not both".into());
@@ -146,6 +154,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let dev = driver.find_sm70_device()?;
     sampler.validate()?;
     if let Some(path) = gguf {
+        let spec_method = match spec_mode {
+            CliSpecMode::Standard(m) => m,
+            CliSpecMode::Suffix | CliSpecMode::Lookahead => {
+                return Err("--gguf does not yet support --spec-type suffix|lookahead (HybridModel/Qwen4Model do not implement SpeculativeTarget; use none, ngram, or mtp)".into());
+            }
+        };
         if model_dir.is_some() || sampler.temperature != 0.
             || options.kv_format != KvFormat::Fp32 || draft_model_dir.is_some()
             || draft_vpack_dir.is_some() || !matches!(spec_method, SpeculativeMethod::None | SpeculativeMethod::Ngram { .. } | SpeculativeMethod::Mtp { .. })
@@ -260,17 +274,52 @@ fn main() -> Result<(), Box<dyn Error>> {
             KvFormat::Fp16 => "fp16",
             KvFormat::Int8 => "int8",
         };
-        if spec_method != SpeculativeMethod::None {
-            let mut controller = adaptive.then(|| speculative::AdaptiveDraftController::new(spec_draft_tokens));
-            let res = speculative::generate_speculative_with_controller(
-                &mut model,
-                draft_model.as_mut(),
-                &ids,
-                count,
-                spec_method,
-                sampler,
-                controller.as_mut(),
-            )?;
+        let spec_res = match spec_mode {
+            CliSpecMode::Standard(SpeculativeMethod::None) => None,
+            CliSpecMode::Standard(spec_method) => {
+                let mut controller =
+                    adaptive.then(|| speculative::AdaptiveDraftController::new(spec_draft_tokens));
+                Some(speculative::generate_speculative_with_controller(
+                    &mut model,
+                    draft_model.as_mut(),
+                    &ids,
+                    count,
+                    spec_method,
+                    sampler,
+                    controller.as_mut(),
+                )?)
+            }
+            CliSpecMode::Suffix => {
+                let mut cfg = spec_arch::suffix::SuffixDecodingConfig::default();
+                cfg.min_match_len = ngram_min;
+                if let Some(k) = spec_draft_tokens_opt {
+                    cfg.max_draft = k;
+                }
+                let mut cache = spec_arch::suffix::SuffixTreeCache::new(cfg.max_depth);
+                Some(spec_arch::suffix::generate_suffix(
+                    &mut model,
+                    &ids,
+                    count,
+                    &mut cache,
+                    &cfg,
+                    sampler,
+                )?)
+            }
+            CliSpecMode::Lookahead => {
+                let mut cfg = spec_arch::suffix::LookaheadConfig::default();
+                if let Some(k) = spec_draft_tokens_opt {
+                    cfg.ngram_size = (k + 1).max(2);
+                }
+                Some(spec_arch::suffix::generate_lookahead(
+                    &mut model,
+                    &ids,
+                    count,
+                    &cfg,
+                    sampler,
+                )?)
+            }
+        };
+        if let Some(res) = spec_res {
             if print_ids { println!("ids={:?}", res.tokens); }
             println!("{prompt}{}", tok.decode(&res.tokens)?);
             let ttft = res.ttft.as_secs_f64();

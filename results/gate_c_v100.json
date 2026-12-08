@@ -1,0 +1,53 @@
+{
+  "gate": "C",
+  "measurements": [
+    {
+      "kind": "gpu_measurement", "benchmark": "hbm_read_128_f32",
+      "gpu": {"name": "Tesla V100-PCIE-32GB", "uuid": "GPU-dc5ebc78-a42b-de12-1fa8-420c1581e981", "sm": 70, "multiprocessors": 80, "total_mem_bytes": 34210971648},
+      "driver": "561.17", "driver_api_version": 12060, "tools": {"emitter": "voltasass-toolchain", "timer": "cuEventElapsedTime"},
+      "kernel_sha256": "f6e127e8c5e2470561760bc13f4bdbf0d865108b41efde1121389d2c5dcb9440", "weight_layout_hash": null, "baseline_id": null,
+      "shape": {"grid_x": 2048, "source_bytes": 268435456, "in_kernel_iterations": 8},
+      "execution_mode": "eager", "resources": {"threads": 128, "registers": 50, "shared_bytes": 0},
+      "clock_power_temperature": {"sample": "post_suite", "sm_mhz": 1380, "memory_mhz": 877, "power_w": 41.73, "power_limit_w": 150, "temperature_c": 43},
+      "timing": {"warmup": 128, "repeats": 15, "launches_per_sample": 1, "median_us": 326.6560137271881, "p95_us": 336.89600229263306, "samples_us": [336.89600229263306, 327.67999172210693, 326.6560137271881, 326.6560137271881, 325.6320059299469, 324.6079981327057, 326.6560137271881, 325.6320059299469, 326.6560137271881, 325.6320059299469, 326.6560137271881, 327.67999172210693, 325.6320059299469, 327.67999172210693, 326.6560137271881]},
+      "work": {"useful_bytes": 268435456, "actual_HBM_bytes": null, "useful_flops": 0, "executed_flops": 0},
+      "effective_GB_s": 821.7679905449041, "precision_contract": "per-thread wrapping u32 sum over f32 bits", "verified": true
+    },
+    {
+      "kind": "gpu_measurement", "benchmark": "hbm_copy_128_f32",
+      "gpu": {"name": "Tesla V100-PCIE-32GB", "uuid": "GPU-dc5ebc78-a42b-de12-1fa8-420c1581e981", "sm": 70, "multiprocessors": 80, "total_mem_bytes": 34210971648},
+      "driver": "561.17", "driver_api_version": 12060, "tools": {"emitter": "voltasass-toolchain", "timer": "cuEventElapsedTime"},
+      "kernel_sha256": "35673c3ab616eb177885e9627c9cf83cceeadb47e84d31142f975bcc90058580", "weight_layout_hash": null, "baseline_id": null,
+      "shape": {"grid_x": 2048, "source_bytes": 134217728, "in_kernel_iterations": 4},
+      "execution_mode": "eager", "resources": {"threads": 128, "registers": 50, "shared_bytes": 0},
+      "clock_power_temperature": {"sample": "post_suite", "sm_mhz": 1380, "memory_mhz": 877, "power_w": 41.73, "power_limit_w": 150, "temperature_c": 43},
+      "timing": {"warmup": 128, "repeats": 15, "launches_per_sample": 1, "median_us": 350.20801424980164, "p95_us": 358.39998722076416, "samples_us": [358.39998722076416, 350.20801424980164, 346.1120128631592, 347.135990858078, 350.20801424980164, 350.20801424980164, 349.1840064525604, 347.135990858078, 350.20801424980164, 350.20801424980164, 349.1840064525604, 348.1599986553192, 354.3039858341217, 347.135990858078, 351.23199224472046]},
+      "work": {"useful_bytes": 268435456, "actual_HBM_bytes": null, "useful_flops": 0, "executed_flops": 0},
+      "effective_GB_s": 766.5028927879598, "precision_contract": "bit-exact f32 copy", "verified": true
+    },
+    {
+      "kind": "gpu_measurement", "benchmark": "l2_read_128_f32",
+      "gpu": {"name": "Tesla V100-PCIE-32GB", "uuid": "GPU-dc5ebc78-a42b-de12-1fa8-420c1581e981", "sm": 70, "multiprocessors": 80, "total_mem_bytes": 34210971648},
+      "driver": "561.17", "driver_api_version": 12060, "tools": {"emitter": "voltasass-toolchain", "timer": "cuEventElapsedTime"},
+      "kernel_sha256": "f82678a6362aff4e5997a3407c96a4ac149bebfe46c188baa7e72c522f6f0561", "weight_layout_hash": null, "baseline_id": null,
+      "shape": {"grid_x": 2048, "source_bytes": 2097152, "in_kernel_iterations": 64},
+      "execution_mode": "eager", "resources": {"threads": 128, "registers": 50, "shared_bytes": 0},
+      "clock_power_temperature": {"sample": "post_suite", "sm_mhz": 1380, "memory_mhz": 877, "power_w": 41.73, "power_limit_w": 150, "temperature_c": 43},
+      "timing": {"warmup": 128, "repeats": 15, "launches_per_sample": 1, "median_us": 917.5040125846863, "p95_us": 951.2959718704224, "samples_us": [928.76797914505, 929.7919869422913, 901.1200070381165, 909.3120098114014, 890.8799886703491, 951.2959718704224, 910.3360176086426, 908.2880020141602, 888.8319730758667, 921.5999841690063, 944.1279768943787, 923.6479997634888, 917.5040125846863, 919.5520281791687, 897.0239758491516]},
+      "work": {"useful_bytes": 2147483648, "actual_HBM_bytes": null, "useful_flops": 0, "executed_flops": 0},
+      "effective_GB_s": 2340.5713964676374, "precision_contract": "per-thread wrapping u32 sum over f32 bits", "verified": true
+    },
+    {
+      "kind": "gpu_measurement", "benchmark": "launch_overhead",
+      "gpu": {"name": "Tesla V100-PCIE-32GB", "uuid": "GPU-dc5ebc78-a42b-de12-1fa8-420c1581e981", "sm": 70, "multiprocessors": 80, "total_mem_bytes": 34210971648},
+      "driver": "561.17", "driver_api_version": 12060, "tools": {"emitter": "voltasass-toolchain", "timer": "cuEventElapsedTime"},
+      "kernel_sha256": "c91f9bf7d8f6f30ae18a055ffe18aacd79e8285c19a7463299eaa97ed5fb29dd", "weight_layout_hash": null, "baseline_id": null,
+      "shape": {"grid_x": 1, "source_bytes": 0, "in_kernel_iterations": 0},
+      "execution_mode": "eager", "resources": {"threads": 1, "registers": 4, "shared_bytes": 0},
+      "clock_power_temperature": {"sample": "post_suite", "sm_mhz": 1380, "memory_mhz": 877, "power_w": 41.73, "power_limit_w": 150, "temperature_c": 43},
+      "timing": {"warmup": 128, "repeats": 15, "launches_per_sample": 1000, "median_us": 2.9480960369110107, "p95_us": 5.9607038497924805, "samples_us": [4.440063953399658, 4.899839878082275, 5.9607038497924805, 4.951039791107178, 4.074495792388916, 4.5352959632873535, 3.7990400791168213, 2.7555840015411377, 2.604032039642334, 2.6060800552368164, 2.8149759769439697, 2.9480960369110107, 2.6030080318450928, 2.604032039642334, 2.6030080318450928]},
+      "work": {"useful_bytes": 0, "actual_HBM_bytes": null, "useful_flops": 0, "executed_flops": 0},
+      "effective_GB_s": null, "precision_contract": "no parameters or outputs", "verified": true
+    }
+  ]
+}

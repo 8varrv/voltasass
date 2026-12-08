@@ -11,7 +11,25 @@ use voltasass_runtime::{CudaContext, DeviceBuffer, RuntimeError};
 
 type LoadResult<T> = Result<T, Box<dyn Error>>;
 #[path = "vpack_cache.rs"]
-pub mod vpack_cache;
+mod vpack_impl;
+pub mod vpack_cache {
+    pub(crate) use super::vpack_impl::sha256_hex;
+    pub use super::vpack_impl::{load, load_tokenizer};
+    use super::*;
+
+    pub fn save(
+        model: &QwenModel,
+        dir: &Path,
+        tokenizer: Option<&Path>,
+        position_limit: usize,
+    ) -> LoadResult<()> {
+        if model.e.extended_rope.is_some() || model.e.softcap.is_some() {
+            return Err("vpack v1 cannot encode extended RoPE or final logit softcap".into());
+        }
+        super::vpack_impl::save(model, dir, tokenizer, position_limit)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelType {
     Qwen3,
@@ -76,9 +94,146 @@ fn rotary_dim(j: &crate::safetensors::Value, head_dim: usize) -> LoadResult<usiz
     }
     Ok(dim)
 }
+/// Optional architecture settings kept separately so existing QwenConfig literals remain valid.
+#[derive(Default, Clone, Debug)]
+pub struct ArchitectureOptions {
+    pub rope: Option<ExtendedRope>,
+    pub final_logit_softcap: Option<f32>,
+}
+#[derive(Clone, Debug)]
+pub enum ExtendedRope {
+    Yarn(arch_ext::YarnRopeScaling),
+    LongRope {
+        scaling: arch_ext::LongRopeScaling,
+        attention_factor: Option<f32>,
+    },
+}
+
+impl ArchitectureOptions {
+    fn parse(j: &safetensors::Value, cfg: &QwenConfig, width: usize) -> LoadResult<Self> {
+        let float = |v: &safetensors::Value, k: &str| -> LoadResult<Option<f32>> {
+            match v.get(k) {
+                Ok(a) if a.scalar()? != "null" => Ok(Some(a.scalar()?.parse()?)),
+                _ => Ok(None),
+            }
+        };
+        let final_logit_softcap =
+            float(j, "final_logit_softcap")?.or(float(j, "final_logit_softcapping")?);
+        let mut opts = Self {
+            rope: None,
+            final_logit_softcap,
+        };
+        if let Ok(v) = j.get("rope_scaling") {
+            if v.scalar().ok() != Some("null") {
+                let kind = v.get("rope_type").or_else(|_| v.get("type"))?.text()?;
+                let original = || -> LoadResult<usize> {
+                    Ok(v.get("original_max_position_embeddings")
+                        .or_else(|_| j.get("original_max_position_embeddings"))?
+                        .scalar()?
+                        .parse()?)
+                };
+                let theta = cfg.layer.rope_theta as f32;
+                opts.rope = match kind {
+                    "yarn" => Some(ExtendedRope::Yarn(arch_ext::YarnRopeScaling {
+                        head_dim: width,
+                        rope_theta: theta,
+                        factor: v.get("factor")?.scalar()?.parse()?,
+                        original_max_pos: original()?,
+                        beta_fast: float(v, "beta_fast")?.unwrap_or(32.),
+                        beta_slow: float(v, "beta_slow")?.unwrap_or(1.),
+                        attention_factor: float(v, "attention_factor")?,
+                    })),
+                    "longrope" => {
+                        let factors = |k: &str| -> LoadResult<Vec<f32>> {
+                            v.get(k)?
+                                .arr()?
+                                .iter()
+                                .map(|x| Ok(x.scalar()?.parse()?))
+                                .collect()
+                        };
+                        let scaling = arch_ext::LongRopeScaling {
+                            head_dim: width,
+                            rope_theta: theta,
+                            original_max_pos: original()?,
+                            max_pos: j.get("max_position_embeddings")?.scalar()?.parse()?,
+                            short_factor: factors("short_factor")?,
+                            long_factor: factors("long_factor")?,
+                        };
+                        Some(ExtendedRope::LongRope {
+                            scaling,
+                            attention_factor: float(v, "attention_factor")?,
+                        })
+                    }
+                    "default" | "llama3" => None,
+                    _ => return Err("unsupported scaled RoPE type".into()),
+                };
+            }
+        }
+        opts.validate(width)?;
+        Ok(opts)
+    }
+
+    pub fn validate(&self, width: usize) -> LoadResult<()> {
+        let positive = |x: f32| x.is_finite() && x > 0.;
+        if width == 0 || width % 2 != 0 {
+            return Err("invalid rotary width".into());
+        }
+        let valid = match &self.rope {
+            None => true,
+            Some(ExtendedRope::Yarn(y)) => {
+                y.head_dim == width
+                    && y.rope_theta.is_finite()
+                    && y.rope_theta > 1.
+                    && y.original_max_pos > 0
+                    && y.factor.is_finite()
+                    && y.factor >= 1.
+                    && positive(y.beta_slow)
+                    && y.beta_fast.is_finite()
+                    && y.beta_fast > y.beta_slow
+                    && y.attention_factor.is_none_or(positive)
+                    && y.inv_freqs().iter().all(|f| f.is_finite())
+            }
+            Some(ExtendedRope::LongRope { scaling: l, attention_factor }) => {
+                attention_factor.is_none_or(positive)
+                    && l.head_dim == width
+                    && positive(l.rope_theta)
+                    && l.original_max_pos > 1
+                    && l.max_pos >= l.original_max_pos
+                    && [&l.short_factor, &l.long_factor]
+                        .iter()
+                        .all(|v| v.len() == width / 2
+                            && v.iter().copied().all(positive)
+                            && l.frequencies(v).all(f32::is_finite))
+            }
+        };
+        if !valid
+            || self
+                .final_logit_softcap
+                .is_some_and(|c| !arch_ext::valid_softcap(c))
+        {
+            return Err("invalid extended RoPE settings or logit softcap".into());
+        }
+        Ok(())
+    }
+}
+
 impl QwenConfig {
+    /// Load all checkpoint settings for use with a standalone weights file.
+    pub fn from_json_with_architecture(
+        path: impl AsRef<Path>,
+        capacity: usize,
+    ) -> LoadResult<(Self, usize, ArchitectureOptions)> {
+        let j = safetensors::json_file(path)?;
+        let cfg = Self::base_from_value(&j, capacity)?;
+        let width = rotary_dim(&j, cfg.layer.head_dim)?;
+        let opts = ArchitectureOptions::parse(&j, &cfg, width)?;
+        Ok((cfg, width, opts))
+    }
+
+    /// Read the base config. Directory loaders read architecture options from the checkpoint.
+    /// Use from_json_with_architecture for settings stored separately from the weights.
     pub fn from_json(path: impl AsRef<Path>, capacity: usize) -> LoadResult<Self> {
-        Self::from_value(&crate::safetensors::json_file(path)?, capacity)
+        Ok(Self::from_json_with_architecture(path, capacity)?.0)
     }
     /// Read the architecture and the width of its rotated head prefix together.
     /// Use this with load_model_with_rotary_dim for a standalone weight file.
@@ -86,12 +241,22 @@ impl QwenConfig {
         path: impl AsRef<Path>,
         capacity: usize,
     ) -> LoadResult<(Self, usize)> {
-        let j = crate::safetensors::json_file(path)?;
-        let config = Self::from_value(&j, capacity)?;
-        let width = rotary_dim(&j, config.layer.head_dim)?;
+        let (config, width, opts) = Self::from_json_with_architecture(path, capacity)?;
+        if opts.rope.is_some() || opts.final_logit_softcap.is_some() {
+            return Err("extended RoPE and logit soft-capping require from_json_with_architecture".into());
+        }
         Ok((config, width))
     }
     fn from_value(j: &crate::safetensors::Value, capacity: usize) -> LoadResult<Self> {
+        let cfg = Self::base_from_value(j, capacity)?;
+        let opts = ArchitectureOptions::parse(j, &cfg, rotary_dim(j, cfg.layer.head_dim)?)?;
+        if opts.rope.is_some() || opts.final_logit_softcap.is_some() {
+            return Err("unsupported architecture in vpack v1".into());
+        }
+        Ok(cfg)
+    }
+
+    fn base_from_value(j: &safetensors::Value, capacity: usize) -> LoadResult<Self> {
         let number = |k: &str| -> LoadResult<usize> { Ok(j.get(k)?.scalar()?.parse()?) };
         let model_type = match j.get("model_type")?.text()? {
             "qwen3" => ModelType::Qwen3,
@@ -125,28 +290,31 @@ impl QwenConfig {
             .ok()
             .filter(|v| v.scalar().ok() != Some("null"))
         {
-            if v.get("rope_type").or_else(|_| v.get("type"))?.text()? != "llama3" {
-                return Err("unsupported scaled RoPE type".into());
+            match v.get("rope_type").or_else(|_| v.get("type"))?.text()? {
+                "yarn" | "longrope" | "default" => None,
+                "llama3" => {
+                    let s = Llama3Scaling {
+                        factor: v.get("factor")?.scalar()?.parse()?,
+                        low_freq_factor: v.get("low_freq_factor")?.scalar()?.parse()?,
+                        high_freq_factor: v.get("high_freq_factor")?.scalar()?.parse()?,
+                        original_max_position_embeddings: v
+                            .get("original_max_position_embeddings")?
+                            .scalar()?
+                            .parse()?,
+                    };
+                    if !(s.factor.is_finite()
+                        && s.factor >= 1.
+                        && s.low_freq_factor > 0.
+                        && s.high_freq_factor.is_finite()
+                        && s.high_freq_factor > s.low_freq_factor
+                        && s.original_max_position_embeddings > 0)
+                    {
+                        return Err("invalid RoPE scaling".into());
+                    }
+                    Some(s)
+                }
+                _ => return Err("unsupported scaled RoPE type".into()),
             }
-            let s = Llama3Scaling {
-                factor: v.get("factor")?.scalar()?.parse()?,
-                low_freq_factor: v.get("low_freq_factor")?.scalar()?.parse()?,
-                high_freq_factor: v.get("high_freq_factor")?.scalar()?.parse()?,
-                original_max_position_embeddings: v
-                    .get("original_max_position_embeddings")?
-                    .scalar()?
-                    .parse()?,
-            };
-            if !(s.factor.is_finite()
-                && s.factor >= 1.
-                && s.low_freq_factor > 0.
-                && s.high_freq_factor.is_finite()
-                && s.high_freq_factor > s.low_freq_factor
-                && s.original_max_position_embeddings > 0)
-            {
-                return Err("invalid RoPE scaling".into());
-            }
-            Some(s)
         } else {
             None
         };
@@ -214,6 +382,7 @@ impl QwenConfig {
     }
 }
 pub struct QwenModel {
+    adapters: Option<arch_ext::GpuLoraRunner>,
     refine_prefill: bool,
     head_graph: Option<voltasass_runtime::CudaGraphExec>,
     full_graph: std::collections::BTreeMap<u32, voltasass_runtime::CudaGraphExec>,
@@ -459,15 +628,7 @@ pub fn load_model_with_options(
     ctx: CudaContext,
     options: DecodeOptions,
 ) -> LoadResult<QwenModel> {
-    let c = config.layer;
-    let checkpoint = path.as_ref();
-    let json = checkpoint.join("config.json");
-    let rotary = if checkpoint.is_dir() && json.try_exists()? {
-        rotary_dim(&crate::safetensors::json_file(json)?, c.head_dim)?
-    } else {
-        c.head_dim
-    };
-    load_model_with_rotary_dim(checkpoint, config, ctx, options, rotary)
+    load_checkpoint(path.as_ref(), config, ctx, options, None)
 }
 
 /// Explicit rotary width for a standalone safetensors file or programmatic configuration.
@@ -478,7 +639,48 @@ pub fn load_model_with_rotary_dim(
     options: DecodeOptions,
     rotary: usize,
 ) -> LoadResult<QwenModel> {
+    load_checkpoint(path.as_ref(), config, ctx, options, Some(rotary))
+}
+
+fn load_checkpoint(
+    path: &Path,
+    config: QwenConfig,
+    ctx: CudaContext,
+    options: DecodeOptions,
+    width: Option<usize>,
+) -> LoadResult<QwenModel> {
+    let json = if path.is_dir() {
+        path.join("config.json")
+    } else {
+        path.with_file_name("config.json")
+    };
+    let (rotary, arch) = if json.try_exists()? {
+        let metadata = safetensors::json_file(json)?;
+        let rotary = match width {
+            Some(rotary) => rotary,
+            None => rotary_dim(&metadata, config.layer.head_dim)?,
+        };
+        (rotary, ArchitectureOptions::parse(&metadata, &config, rotary)?)
+    } else {
+        (width.unwrap_or(config.layer.head_dim), ArchitectureOptions::default())
+    };
+    load_model_with_architecture(path, config, ctx, options, rotary, arch)
+}
+
+/// Load weights with explicit architecture settings, including when metadata lives elsewhere.
+pub fn load_model_with_architecture(
+    path: impl AsRef<Path>,
+    config: QwenConfig,
+    ctx: CudaContext,
+    options: DecodeOptions,
+    rotary: usize,
+    arch: ArchitectureOptions,
+) -> LoadResult<QwenModel> {
     let c = config.layer;
+    arch.validate(rotary)?;
+    if config.rope_scaling.is_some() && arch.rope.is_some() {
+        return Err("conflicting RoPE configurations".into());
+    }
     c.validate()?;
     let h = c.hidden_size;
     let vocab = config.vocab_size;
@@ -494,7 +696,9 @@ pub fn load_model_with_rotary_dim(
         return Err("invalid model dimensions".into());
     }
     let mut f = Safetensors::open(path)?;
-    let e = DecodeEngine::new(ctx)?;
+    let mut e = DecodeEngine::new(ctx)?;
+    e.set_final_logit_softcap(arch.final_logit_softcap)?;
+    e.extended_rope = arch.rope;
     let ctx = &e.ctx;
     let embeddings = dense(&mut f, ctx, "model.embed_tokens.weight", &[vocab, h])?;
     let gamma = dense(&mut f, ctx, "model.norm.weight", &[h])?;
@@ -535,10 +739,7 @@ pub fn load_model_with_rotary_dim(
             2 * h,
             None,
         )?;
-        let shared_head_norm = if f
-            .info(&format!("{prefix}.shared_head.norm.weight"))
-            .is_ok()
-        {
+        let shared_head_norm = if f.info(&format!("{prefix}.shared_head.norm.weight")).is_ok() {
             dense(
                 &mut f,
                 ctx,
@@ -570,8 +771,11 @@ pub fn load_model_with_rotary_dim(
             shared_head_norm,
         )?);
     }
-    assemble(e, config, options, layers, mtp_layers, embeddings, gamma, head)
+    assemble(
+        e, config, options, layers, mtp_layers, embeddings, gamma, head,
+    )
 }
+
 fn assemble(
     e: DecodeEngine,
     config: QwenConfig,
@@ -588,6 +792,7 @@ fn assemble(
     let logits = ctx.alloc(vocab * 4)?;
     ctx.synchronize()?;
     Ok(QwenModel {
+        adapters: None,
         refine_prefill: true,
         candidates: ctx.alloc(crate::argmax::blocks(vocab as u32) as usize * 8)?,
         winner: ctx.alloc(8)?,
@@ -610,6 +815,70 @@ fn assemble(
     })
 }
 impl QwenModel {
+    fn invalidate_projection_graphs(&mut self) -> Result<(), RuntimeError> {
+        self.e.stream().synchronize()?;
+        self.full_graph.clear();
+        self.head_graph = None;
+        Ok(())
+    }
+
+    /// Upload or replace a LoRA adapter for the language-model output projection.
+    pub fn attach_adapter(&mut self, adapter: &arch_ext::LoraAdapter) -> Result<(), RuntimeError> {
+        adapter.validate().map_err(RuntimeError::InvalidArg)?;
+        if adapter.in_dim != self.c.layer.hidden_size || adapter.out_dim != self.c.vocab_size {
+            return Err(RuntimeError::InvalidArg("adapter must target lm_head"));
+        }
+        if self.active_adapter() == Some(adapter.id.as_str()) {
+            self.invalidate_projection_graphs()?;
+        }
+        if self.adapters.is_none() {
+            self.adapters = Some(arch_ext::GpuLoraRunner::new(self.e.ctx.clone())?);
+        }
+        self.adapters.as_mut().unwrap().upload_adapter(adapter)
+    }
+
+    pub fn active_adapter(&self) -> Option<&str> {
+        self.adapters.as_ref()?.active_id()
+    }
+
+    pub fn set_active_adapter(&mut self, id: Option<&str>) -> Result<(), RuntimeError> {
+        if self.active_adapter() == id {
+            return Ok(());
+        }
+        self.invalidate_projection_graphs()?;
+        let runner = self
+            .adapters
+            .as_mut()
+            .ok_or(RuntimeError::InvalidArg("no adapters attached"))?;
+        match id {
+            Some(id) => runner.activate(id),
+            None => {
+                runner.deactivate();
+                Ok(())
+            }
+        }
+    }
+
+    pub fn detach_adapter(&mut self, id: &str) -> Result<bool, RuntimeError> {
+        if self.active_adapter() == Some(id) {
+            self.invalidate_projection_graphs()?;
+        }
+        Ok(self.adapters.as_mut().is_some_and(|r| r.detach(id)))
+    }
+
+    pub fn set_final_logit_softcap(&mut self, cap: Option<f32>) -> Result<(), RuntimeError> {
+        self.invalidate_projection_graphs()?;
+        self.e.set_final_logit_softcap(cap)
+    }
+
+    fn project_normalized(&self, norm: u64) -> Result<(), RuntimeError> {
+        gem(&self.e, &self.head, norm, self.logits.device_ptr())?;
+        if let Some(r) = self.adapters.as_ref().filter(|r| r.active_id().is_some()) {
+            r.launch_ptr(self.e.stream(), norm, self.logits.device_ptr())?;
+        }
+        self.e.apply_model_logit_softcap(&self.logits)
+    }
+
     pub fn has_hmma_prefill(&self) -> bool {
         self.e.has_hmma_prefill()
     }
@@ -652,6 +921,7 @@ impl QwenModel {
                 .iter()
                 .map(crate::mtp::MtpModule::resident_bytes)
                 .sum::<usize>()
+            + self.adapters.as_ref().map_or(0, arch_ext::GpuLoraRunner::resident_bytes)
             + self
                 .verify_scratch
                 .as_ref()
@@ -775,8 +1045,8 @@ impl QwenModel {
         &mut self, tokens: &[usize], start_pos: usize, want_logits: bool,
         need_hidden: bool, out: &mut VerifyBatchOutput,
     ) -> Result<(), RuntimeError> {
-        if self.c.layer.head_dim == 256 {
-            return self.verify_wide(tokens, start_pos, want_logits, need_hidden, out);
+        if self.c.layer.head_dim == 256 || self.active_adapter().is_some() || self.e.softcap.is_some() {
+            return self.verify_serial(tokens, start_pos, want_logits, need_hidden, out);
         }
         crate::layer::verify_batch::run(
             &self.e,
@@ -797,7 +1067,7 @@ impl QwenModel {
             out,
         )
     }
-    fn verify_wide(
+    fn verify_serial(
         &mut self,
         tokens: &[usize],
         start: usize,
@@ -806,6 +1076,7 @@ impl QwenModel {
         out: &mut VerifyBatchOutput,
     ) -> Result<(), RuntimeError> {
         if tokens.is_empty()
+            || start > self.kv_prefix()
             || start
                 .checked_add(tokens.len())
                 .is_none_or(|n| n > self.c.max_seq_len)
@@ -853,13 +1124,9 @@ impl QwenModel {
         let eps = self.c.layer.rms_eps;
         let mtp = &mut self.mtp_layers[mtp_idx];
         mtp.forward_step_host(&self.e, &self.embeddings, prev_hidden, token_id, pos, eps)?;
-        gem(
-            &self.e,
-            &self.head,
-            mtp.norm_ptr(),
-            self.logits.device_ptr(),
-        )?;
-        let hidden = mtp.download_hidden(&self.e)?;
+        let norm = mtp.norm_ptr();
+        self.project_normalized(norm)?;
+        let hidden = self.mtp_layers[mtp_idx].download_hidden(&self.e)?;
         let mut logits = vec![0f32; self.c.vocab_size];
         self.logits.copy_to(&mut logits)?;
         Ok((hidden, logits))
@@ -926,7 +1193,7 @@ impl QwenModel {
                 )?;
             }
             let norm_ptr = self.mtp_layers[mtp_idx].norm_ptr();
-            gem(&self.e, &self.head, norm_ptr, self.logits.device_ptr())?;
+            self.project_normalized(norm_ptr)?;
             let next_tok = if need_logits {
                 self.e.stream().synchronize()?;
                 let mut l = vec![0f32; self.c.vocab_size];
@@ -1028,12 +1295,7 @@ impl QwenModel {
     fn project(&self) -> Result<(), RuntimeError> {
         self.e
             .final_norm(&self.hidden, &self.gamma, &self.norm, self.c.layer.rms_eps)?;
-        gem(
-            &self.e,
-            &self.head,
-            self.norm.device_ptr(),
-            self.logits.device_ptr(),
-        )
+        self.project_normalized(self.norm.device_ptr())
     }
     fn prefill_hidden(&mut self, tokens: &[u32]) -> Result<(), RuntimeError> {
         self.prefill_history(tokens, None)

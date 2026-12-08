@@ -1,6 +1,6 @@
 //! Bounded request parsing and persistent response framing.
+use crate::json::quote;
 use std::io::{self, BufRead, Read, Write};
-use voltasass_server::json::quote;
 
 const HEADER_LIMIT: usize = 16 * 1024;
 const BODY_LIMIT: usize = 1024 * 1024;
@@ -11,6 +11,7 @@ pub struct Request {
     pub method: String,
     pub path: String,
     pub body: String,
+    pub json_metrics: bool,
 }
 fn bad(s: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
@@ -64,6 +65,8 @@ pub fn read_with_buffer(
     let mut close = false;
     let mut length = None;
     let mut chunked = false;
+    let mut accepts = None;
+    let mut json_body = false;
     loop {
         let h = line(r, &mut budget, scratch)?;
         if h.is_empty() {
@@ -74,6 +77,23 @@ pub fn read_with_buffer(
             .filter(|(k, _)| token(k))
             .ok_or_else(|| bad("invalid header"))?;
         let v = v.trim_matches([' ', '\t']);
+        if k.eq_ignore_ascii_case("Accept") {
+            accepts = Some(v.split(',').any(|mime| {
+                mime.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("application/json")
+            }));
+        }
+        if k.eq_ignore_ascii_case("Content-Type") {
+            json_body = v
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("application/json");
+        }
         if k.eq_ignore_ascii_case("Expect") {
             expect_continue |= v.eq_ignore_ascii_case("100-continue");
         }
@@ -139,6 +159,7 @@ pub fn read_with_buffer(
         keep_alive: http11 && !close,
         method,
         path,
+        json_metrics: accepts.unwrap_or(json_body),
         body: String::from_utf8(body).map_err(|_| bad("body is not UTF-8"))?,
     })
 }
@@ -157,8 +178,17 @@ impl Connection {
     }
 }
 pub fn json(w: &mut Connection, status: &str, body: &str, extra: &str) -> io::Result<()> {
+    reply(w, status, body, extra, "application/json")
+}
+pub fn reply(
+    w: &mut Connection,
+    status: &str,
+    body: &str,
+    extra: &str,
+    mime: &str,
+) -> io::Result<()> {
     let persist = w.persistence();
-    let reply = format!("HTTP/1.1 {status}\r\nConnection: {persist}\r\n{COMMON}{extra}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+    let reply = format!("HTTP/1.1 {status}\r\nConnection: {persist}\r\n{COMMON}{extra}Content-Type: {mime}\r\nContent-Length: {}\r\n\r\n{body}",body.len());
     w.socket.write_all(reply.as_bytes())
 }
 pub fn error_body(msg: &str, kind: &str) -> String {

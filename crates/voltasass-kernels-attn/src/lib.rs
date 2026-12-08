@@ -4,11 +4,16 @@ mod paged;
 mod prefill;
 mod sm70;
 mod splitkv;
+pub mod tree_attn;
 mod verify;
 pub use hmma::*;
 pub use paged::*;
 pub use prefill::*;
 pub use splitkv::*;
+pub use tree_attn::{
+    build_gqa_tree_verify_attn_f32_cubin, build_kv_compact_f32_cubin,
+    build_kv_compact_paged_fp16_cubin, KvCompactionPlan,
+};
 pub use verify::*;
 use voltasass_core::{
     layout_kernel_params, sm70_hw::PARAM_CBANK_BASE, ControlCode, KernelManifest, KernelParam,

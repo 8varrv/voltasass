@@ -1,5 +1,87 @@
 //! Seeded temperature / top-k / nucleus sampling. A zero temperature is
 //! greedy; k=0 and p=1 disable their corresponding truncation.
+use crate::structured::{AdvancedSamplerConfig, AdvancedSamplerState, TokenLogprob};
+
+/// Optional filters for a request. The base sampler supplies temperature,
+/// top-k, top-p and seed. Mirostat replaces all truncation filters.
+pub type SamplingParams = AdvancedSamplerConfig;
+
+impl AdvancedSamplerConfig {
+    pub(crate) fn has_filters_or_metadata(&self) -> bool {
+        !self.logit_bias.is_empty()
+            || self.dry_multiplier != 0.0
+            || self.min_p != 0.0
+            || self.typical_p != 1.0
+            || self.xtc_probability != 0.0
+            || self.mirostat_v2
+            || self.top_logprobs != 0
+    }
+}
+
+/// Per-request advanced sampling state, including DRY history and Mirostat mu.
+pub struct AdvancedSampler {
+    base: Sampler,
+    params: SamplingParams,
+    state: AdvancedSamplerState,
+}
+
+impl Sampler {
+    pub fn with_advanced(
+        self,
+        mut params: SamplingParams,
+        prompt: &[usize],
+    ) -> Result<AdvancedSampler, &'static str> {
+        self.validate()?;
+        params.temperature = self.temperature as f32;
+        params.seed = self.seed;
+        if !params.temperature.is_finite()
+            || !(0.0..=1.0).contains(&params.min_p)
+            || !(0.0..=1.0).contains(&params.typical_p)
+            || !(0.0..=1.0).contains(&params.xtc_threshold)
+            || !(0.0..=1.0).contains(&params.xtc_probability)
+            || !params.dry_multiplier.is_finite()
+            || params.dry_multiplier < 0.0
+            || (params.dry_multiplier > 0.0
+                && !(params.dry_base.is_finite() && params.dry_base >= 1.0))
+            || (params.mirostat_v2
+                && !(params.mirostat_tau.is_finite()
+                    && params.mirostat_tau > 0.0
+                    && params.mirostat_eta.is_finite()
+                    && params.mirostat_eta > 0.0))
+            || params
+                .logit_bias
+                .values()
+                .any(|v| v.is_nan() || *v == f32::INFINITY)
+        {
+            return Err("invalid advanced sampling parameter");
+        }
+        let mut state = AdvancedSamplerState::new(&params);
+        if params.dry_multiplier > 0.0 {
+            state.history.extend_from_slice(
+                &prompt[prompt.len().saturating_sub(params.dry_penalty_last_n)..],
+            );
+        }
+        Ok(AdvancedSampler {
+            base: self,
+            params,
+            state,
+        })
+    }
+}
+impl AdvancedSampler {
+    pub fn sample(&mut self, logits: &[f32]) -> Result<TokenLogprob, &'static str> {
+        let window = self.params.dry_penalty_last_n;
+        if self.params.dry_multiplier == 0.0 || window == 0 {
+            self.state.history.clear();
+        } else if self.state.history.len() > window.saturating_mul(2) {
+            self.state
+                .history
+                .drain(..self.state.history.len() - window);
+        }
+        self.state
+            .sample_truncated(logits, &self.params, Some(&mut self.base))
+    }
+}
 thread_local! {
     static ITEMS: std::cell::RefCell<Vec<(usize, f64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -94,6 +176,7 @@ impl Sampler {
         for (_, w) in items.iter_mut() {
             *w = ((*w - max) / self.temperature).exp();
         }
+        items.truncate(items.partition_point(|x| x.1 > 0.0));
         let threshold = items.iter().map(|x| x.1).sum::<f64>() * self.top_p;
         let mut mass = 0.;
         let mut end = 0;

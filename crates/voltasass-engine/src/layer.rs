@@ -454,6 +454,8 @@ pub const STAGES: [&str; 12] = [
     "Residual add (K16 only)",
 ];
 pub struct DecodeEngine {
+    pub(crate) extended_rope: Option<crate::model::ExtendedRope>,
+    pub(crate) softcap: Option<(crate::arch_ext::GpuSoftcapRunner, f32)>,
     scratch: RefCell<Option<(ScratchShape, std::rc::Weak<SerialScratch>)>>,
     k32: RefCell<HashMap<(usize, usize, Projection), Rc<K32Kernel>>>,
     batch: prefill::Kernels,
@@ -496,6 +498,34 @@ pub struct DecodeEngine {
     add: CudaFunction,
 }
 impl DecodeEngine {
+    pub fn set_final_logit_softcap(&mut self, cap: Option<f32>) -> R<()> {
+        match cap {
+            None => self.softcap = None,
+            Some(c) if crate::arch_ext::valid_softcap(c) => {
+                if let Some((_, old)) = &mut self.softcap {
+                    *old = c;
+                } else {
+                    self.softcap =
+                        Some((crate::arch_ext::GpuSoftcapRunner::new(self.ctx.clone())?, c));
+                }
+            }
+            Some(_) => return Err(RuntimeError::InvalidArg("invalid final logit softcap")),
+        }
+        Ok(())
+    }
+
+    pub fn apply_final_logit_softcap(&self, logits: &DeviceBuffer) -> R<()> {
+        crate::arch_ext::reject_external_capture(&self.stream)?;
+        self.apply_model_logit_softcap(logits)
+    }
+
+    pub(crate) fn apply_model_logit_softcap(&self, logits: &DeviceBuffer) -> R<()> {
+        if let Some((runner, cap)) = &self.softcap {
+            runner.launch_model_owned(&self.stream, logits, logits, logits.size_bytes() / 4, *cap)?;
+        }
+        Ok(())
+    }
+
     fn k32_kernel(&self, n: usize, k: usize, projection: Projection) -> R<Rc<K32Kernel>> {
         let mut kernels = self.k32.borrow_mut();
         if let Some(kernel) = kernels.get(&(n, k, projection)) {
@@ -539,6 +569,8 @@ impl DecodeEngine {
             );
         }
         Ok(Self {
+            extended_rope: None,
+            softcap: None,
             qkv_prep_paged16_norm: qkv_prep(true)?,
             qkv_prep_paged16_plain: qkv_prep(false)?,
             eager_prep_norm: eager_prep(true)?,
@@ -692,20 +724,29 @@ impl DecodeEngine {
         let serial = if let Some(serial) = cached {
             serial
         } else {
-            let half = rotary_dim / 2;
-            let freq: Vec<_> = (0..half)
-                .map(|j| c.rope_theta.powf(-(j as f64) / half as f64))
-                .map(|f| scaling.map_or(f, |s| s.frequency(f)))
-                .collect();
-            let mut cos = Vec::with_capacity(capacity * half);
-            let mut sin = Vec::with_capacity(capacity * half);
-            for pos in 0..capacity {
-                for &f in &freq {
-                    let (s, t) = (pos as f64 * f).sin_cos();
-                    cos.push(t as f32);
-                    sin.push(s as f32);
+            let (cos, sin) = match &self.extended_rope {
+                Some(crate::model::ExtendedRope::Yarn(y)) => y.cos_sin_table(capacity).map_err(RuntimeError::InvalidArg)?,
+                Some(crate::model::ExtendedRope::LongRope { scaling, attention_factor }) => {
+                    scaling.table_with_scale(capacity, attention_factor.unwrap_or_else(|| scaling.scaling_factor())).map_err(RuntimeError::InvalidArg)?
                 }
-            }
+                None => {
+                    let half = rotary_dim / 2;
+                    let freq: Vec<_> = (0..half)
+                        .map(|j| c.rope_theta.powf(-(j as f64) / half as f64))
+                        .map(|f| scaling.map_or(f, |s| s.frequency(f)))
+                        .collect();
+                    let mut cos = Vec::with_capacity(capacity * half);
+                    let mut sin = Vec::with_capacity(capacity * half);
+                    for pos in 0..capacity {
+                        for &f in &freq {
+                            let (s, t) = (pos as f64 * f).sin_cos();
+                            cos.push(t as f32);
+                            sin.push(s as f32);
+                        }
+                    }
+                    (cos, sin)
+                }
+            };
             let serial = Rc::new(SerialScratch {
                 norm1: padded(h)?,
                 qkv: alloc(c.q_width() + 2 * kv)?,

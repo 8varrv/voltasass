@@ -1,4 +1,5 @@
 //! End-to-end native SM70 SASS Transformer Decode Engine.
+extern crate self as voltasass_engine;
 mod append;
 mod argmax;
 mod attn_refine;
@@ -18,6 +19,7 @@ mod paged_append;
 pub mod ref_layer;
 pub mod safetensors;
 pub mod sampling;
+pub mod spec_arch;
 pub mod speculative;
 pub mod tokenizer;
 mod unicode;
@@ -33,3 +35,6 @@ pub use speculative::{
 };
 pub mod qwen4_ops;
 pub mod qwen4_loader;
+pub mod serving;
+pub mod structured;
+pub mod arch_ext;

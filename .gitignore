@@ -19,8 +19,10 @@
 *.log
 *.csv
 
-# External extracted review bundle and local benchmark results
-/results/
+# External extracted review bundle and raw disassembly/patch artifacts
+/results/Wave16_SM70_review/
+*.sass
+*.patch
 
 # OS & editor files
 .DS_Store
