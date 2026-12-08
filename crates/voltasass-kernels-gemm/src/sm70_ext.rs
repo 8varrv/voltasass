@@ -2,6 +2,16 @@
 //! checks the complete emitted instruction stream in raw SM70 mode.
 use voltasass_toolchain::isa::*;
 
+fn imm(mut i: Instruction, value: u32) -> Instruction {
+    i.lo = (i.lo & 0xffff_f0ff) | 0x800 | u64::from(value) << 32;
+    i
+}
+pub(crate) fn mad(d: u8, a: u8, factor: u32, c: u8) -> Instruction {
+    imm(imad(d, a, 0, c), factor)
+}
+pub(crate) fn mask(d: u8, a: u8, bits: u32) -> Instruction {
+    imm(lop3(d, a, 0, RZ, 0xc0), bits)
+}
 pub fn ctaid_y(d: u8) -> Instruction {
     let mut i = s2r(d, Special::CtaidX);
     i.hi += 1 << 8; // SR_CTAID.Y follows SR_CTAID.X

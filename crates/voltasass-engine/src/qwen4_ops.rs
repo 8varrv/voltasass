@@ -54,6 +54,88 @@ impl Lexicon {
     }
 }
 
+// These templates come exclusively from the in-tree SM70 emitter (ELF64).
+fn instructions(image: &[u8]) -> Vec<Instruction> {
+    let word = |at| u64::from_le_bytes(image[at..at + 8].try_into().unwrap());
+    let half = |at| u16::from_le_bytes(image[at..at + 2].try_into().unwrap()) as usize;
+    let section = (0..half(60))
+        .map(|i| word(40) as usize + i * half(58))
+        .find(|&at| word(at + 8) & 4 != 0)
+        .expect("executable SM70 section");
+    let start = word(section + 24) as usize;
+    (start..start + word(section + 32) as usize)
+        .step_by(16)
+        .map(|at| Instruction {
+            lo: word(at),
+            hi: word(at + 8),
+        })
+        .collect()
+}
+
+pub(crate) fn multivec_image(
+    (mut manifest, image): (KernelManifest, Vec<u8>),
+    hc_up: bool,
+) -> (KernelManifest, Vec<u8>) {
+    let mut code = instructions(&image);
+    // The HC input pitch is 260 FP32 values and every row is float4 aligned.
+    // Its matrix still has exactly two full G128 groups. Select the aligned
+    // path while retaining the original logical pitch and packed weight pitch.
+    if hc_up {
+        let test = isetp_u32(0, Compare::Ne, 20, 21);
+        let mut matches = code
+            .iter_mut()
+            .filter(|i| i.lo == test.lo && (i.hi ^ test.hi) & ((1 << 41) - 1) == 0);
+        let inst = matches.next().expect("multivector tail predicate");
+        inst.lo = isetp_u32(0, Compare::Ne, 21, 21).lo;
+        assert!(matches.next().is_none());
+        manifest.name.push_str("_hc_up");
+    }
+    // The epilogue increments the output address between candidate stores.
+    // Wait until the store has consumed that address before overwriting it.
+    for i in 0..code.len() - 1 {
+        if code[i].lo & 0xfff == 0x386 {
+            code[i] = code[i].with_read_sb(5);
+            let next = code[i + 1];
+            code[i + 1] = next.with_wait(next.decode_control().wait_mask | 32);
+        }
+    }
+    let cubin = voltasass_toolchain::cubin::emit_cubin(&manifest, &code);
+    (manifest, cubin)
+}
+// The indexed expert builders use an SM70 instruction template with a constant-bank
+// parameter prologue. Insert candidate addressing after that prologue, preserving
+// the original relative control flow and the expert slot in grid.y.
+pub(crate) fn candidate_grid(
+    (mut manifest, image): (KernelManifest, Vec<u8>),
+    regs: &[u8],
+    pitches: &[(u8, u32)],
+) -> (KernelManifest, Vec<u8>) {
+    let mut body = instructions(&image);
+    let mut prefix = Code(vec![]);
+    prefix.params(&manifest, regs);
+    let operands = (1u64 << 41) - 1;
+    let at = body
+        .windows(prefix.0.len())
+        .position(|window| {
+            window
+                .iter()
+                .zip(&prefix.0)
+                .all(|(a, b)| a.lo == b.lo && (a.hi ^ b.hi) & operands == 0)
+        })
+        .expect("K32/router parameter prologue")
+        + prefix.0.len();
+    let mut offset = Code(vec![]);
+    offset.result(s2r(0, Special::CtaidZ));
+    for &(reg, words) in pitches {
+        offset.op(mov32i(1, words * 4));
+        offset.op(imad_wide(reg, 0, 1, reg));
+    }
+    body.splice(at..at, offset.0);
+    manifest.name.push_str("_candidates");
+    let cubin = voltasass_toolchain::cubin::emit_cubin(&manifest, &body);
+    (manifest, cubin)
+}
+
 pub struct Kernel {
     pub manifest: KernelManifest,
     pub cubin: Vec<u8>,
@@ -538,17 +620,28 @@ fn skip_if_p0(c: &mut Code, section: impl FnOnce(&mut Code)) {
 }
 
 pub(crate) fn gdn_conv4_l2_gates() -> Kernel {
+    gdn_conv4_with_output(false)
+}
+pub(crate) fn gdn_conv4_with_output(tape: bool) -> Kernel {
+    let mut args = vec![
+        "qkvz",
+        "weights",
+        "history",
+        "beta_alpha",
+        "a",
+        "bias",
+        "gates",
+    ];
+    if tape {
+        args.push("filtered");
+    }
     kernel_with_shared(
-        "qwen4_gdn_conv4_l2_gates",
-        &[
-            "qkvz",
-            "weights",
-            "history",
-            "beta_alpha",
-            "a",
-            "bias",
-            "gates",
-        ],
+        if tape {
+            "qwen4_gdn_conv4_tape"
+        } else {
+            "qwen4_gdn_conv4_l2_gates"
+        },
+        &args,
         65,
         128,
         512,
@@ -567,6 +660,9 @@ pub(crate) fn gdn_conv4_l2_gates() -> Kernel {
             });
             index(c, 3, 1, 128, 0);
             advance(c, 10, 3, 4);
+            if tape {
+                advance(c, 24, 3, 4);
+            }
             advance(c, 12, 3, 16);
             advance(c, 14, 3, 4);
             // Each lane owns one channel. Fetch the four taps and raw inputs
@@ -608,18 +704,28 @@ pub(crate) fn gdn_conv4_l2_gates() -> Kernel {
                 c.result(mufu(7, 7, Mufu::Rsq));
                 c.op(fmul(6, 6, 7));
             });
-            write(c, 10, 6, 0);
+            write(c, if tape { 24 } else { 10 }, 6, 0);
         },
     )
 }
 
 pub(crate) fn qsa_prep(capacity: u32) -> Kernel {
+    qsa_prepare(capacity, false)
+}
+pub(crate) fn qsa_prepare(capacity: u32, kv_only: bool) -> Kernel {
     kernel(
-        "qwen4_qsa_prep",
+        if kv_only {
+            "qwen4_qsa_kv"
+        } else {
+            "qwen4_qsa_prep"
+        },
         &["q", "k", "v", "qn", "kn", "qout", "kc", "vc", "step"],
-        18,
+        if kv_only { 2 } else { 18 },
         32,
         |c| {
+            if kv_only {
+                c.op(iadd_imm(1, 1, 16));
+            }
             // Map the head's input, gamma and destination to R10, R16 and R20.
             c.op(mov32i(2, 16));
             c.op(isetp_u32(0, Compare::Ge, 1, 2));
@@ -785,34 +891,50 @@ pub(crate) fn hc_inject_norm(moe: bool) -> Kernel {
 /// Each warp owns a value coordinate. State is physically [head,value,key]
 /// so its 128 key coefficients can be reduced without cross-CTA writes.
 pub fn gdn_recurrence() -> Kernel {
-    kernel(
-        "qwen4_gdn_recurrence",
-        &["qkvz", "gates", "state", "y"],
-        512,
-        256,
-        |c| {
-            // One warp owns a state row, one lane owns four contiguous columns.
-            c.result(s2r(9, Special::LaneId));
-            c.op(shf_r_u32_hi_imm(3, RZ, 5, 0));
-            index(c, 8, 1, 8, 3);
-            c.op(shf_r_u32_hi_imm(3, RZ, 7, 8));
-            advance(c, 12, 3, 4);
+    gdn_steps(1)
+}
+pub(crate) fn gdn_steps(m: usize) -> Kernel {
+    let name = if m == 1 {
+        "qwen4_gdn_recurrence".to_owned()
+    } else {
+        format!("qwen4_gdn_recurrence_{m}")
+    };
+    kernel(&name, &["qkvz", "gates", "state", "y"], 512, 256, |c| {
+        // One warp owns a state row, one lane owns four contiguous columns.
+        c.result(s2r(9, Special::LaneId));
+        c.op(shf_r_u32_hi_imm(3, RZ, 5, 0));
+        index(c, 8, 1, 8, 3);
+        c.op(shf_r_u32_hi_imm(3, RZ, 7, 8));
+        advance(c, 12, 3, 4);
+        if m == 1 {
             read(c, 4, 12, 0);
             read(c, 5, 12, 128);
-            advance(c, 16, 8, 4);
-            index(c, 6, 8, 32, 9);
-            advance(c, 14, 6, 16);
-            c.op(mov32i(2, 15));
-            c.op(lop3(3, 3, 2, RZ, 0xc0));
-            c.op(mov(18, 10));
-            c.op(mov(19, 11));
-            advance(c, 18, 8, 4);
+        }
+        advance(c, 16, 8, 4);
+        index(c, 6, 8, 32, 9);
+        advance(c, 14, 6, 16);
+        c.op(mov32i(2, 15));
+        c.op(lop3(3, 3, 2, RZ, 0xc0));
+        c.op(mov(18, 10));
+        c.op(mov(19, 11));
+        advance(c, 18, 8, 4);
+        if m == 1 {
             read(c, 6, 18, 16384);
-            index(c, 3, 3, 32, 9);
-            advance(c, 10, 3, 16);
-            c.result(ldg_off(24, 14, Width::B128, Scope::Sys, 0));
-            c.result(ldg_off(28, 10, Width::B128, Scope::Sys, 8192));
-            c.result(ldg_off(32, 10, Width::B128, Scope::Sys, 0));
+        }
+        index(c, 3, 3, 32, 9);
+        advance(c, 10, 3, 16);
+        c.result(ldg_off(24, 14, Width::B128, Scope::Sys, 0));
+        if m > 1 {
+            c.op(isetp_u32(0, Compare::Eq, 9, RZ));
+        }
+        for j in 0..m as i32 {
+            if m > 1 {
+                read(c, 4, 12, j * 256);
+                read(c, 5, 12, j * 256 + 128);
+                read(c, 6, 18, j * 32768 + 16384);
+            }
+            c.result(ldg_off(28, 10, Width::B128, Scope::Sys, j * 32768 + 8192));
+            c.result(ldg_off(32, 10, Width::B128, Scope::Sys, j * 32768));
             c.op(mov(7, RZ));
             for i in 0..4 {
                 c.op(fmul(24 + i, 24 + i, 4));
@@ -826,15 +948,26 @@ pub fn gdn_recurrence() -> Kernel {
                 c.op(ffma(24 + i, 28 + i, 6, 24 + i));
                 c.op(ffma(7, 24 + i, 32 + i, 7));
             }
-            c.store(stg_off(14, 24, Width::B128, Scope::Sys, 0));
+            if m == 1 {
+                c.store(stg_off(14, 24, Width::B128, Scope::Sys, 0));
+            }
             reduce_lanes(c, 32);
-            c.op(isetp_u32(0, Compare::Gt, 9, RZ));
-            c.op(exit().pred(0, false));
+            if m == 1 {
+                c.op(isetp_u32(0, Compare::Gt, 9, RZ));
+                c.op(exit().pred(0, false));
+            }
             imm(c, 8, 1. / 128f32.sqrt());
             c.op(fmul(7, 7, 8));
-            write(c, 16, 7, 0);
-        },
-    )
+            if m == 1 {
+                write(c, 16, 7, 0);
+            } else {
+                c.store(stg_off(16, 7, Width::B32, Scope::Sys, j * 16384).pred(0, false));
+            }
+        }
+        if m > 1 {
+            c.store(stg_off(14, 24, Width::B128, Scope::Sys, 0));
+        }
+    })
 }
 pub fn gdn_output_norm() -> Kernel {
     norm("qwen4_gdn_output_norm", 128, 32, 128, 0, false, true)

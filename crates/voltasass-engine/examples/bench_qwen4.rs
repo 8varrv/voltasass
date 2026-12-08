@@ -59,10 +59,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             };
             for (i, (label, prompt, count)) in PROMPTS.iter().copied().enumerate() {
                 let ids = model.tokenizer.encode(prompt);
-                let r = model.generate_with_spec(&ids, count, method)?;
+                let cold = model.generate_with_spec(&ids, count, method)?;
                 if mode == "baseline" {
-                    baseline.push(r.tokens.clone());
+                    baseline.push(cold.tokens.clone());
                 }
+                let cold_equal = cold.tokens == baseline[i] && cold.tokens.len() == count;
+                parity &= cold_equal;
+                println!("warmup,{mode},{k},{label},{count},{cold_equal}");
+                let r = model.generate_with_spec(&ids, count, method)?;
                 let mismatch = r.tokens.iter().zip(&baseline[i]).position(|(a, b)| a != b);
                 let equal = r.tokens == baseline[i];
                 parity &= equal;

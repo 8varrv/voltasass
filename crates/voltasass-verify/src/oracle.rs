@@ -70,7 +70,15 @@ pub fn rope_f64(x: &[f64], pos: usize, head_dim: usize, theta: f64) -> Vec<f64> 
     }
     out
 }
-fn silu(g: f64) -> f64 {
+pub(crate) fn sigmoid(g: f64) -> f64 {
+    if g >= 0. {
+        1. / (1. + (-g).exp())
+    } else {
+        let e = g.exp();
+        e / (1. + e)
+    }
+}
+pub(crate) fn silu(g: f64) -> f64 {
     if g >= 0. {
         g / (1. + (-g).exp())
     } else {

@@ -8,6 +8,118 @@
 use crate::{sampling::Sampler, QwenModel};
 use std::{error::Error, time::Duration};
 
+/// Sampling policy and reusable probability storage for one verification step.
+pub enum VerificationMode<'a> {
+    Greedy,
+    Stochastic {
+        sampler: &'a mut Sampler,
+        /// None represents prompt lookup's point mass at each proposed token.
+        draft_probabilities: Option<&'a [Vec<f64>]>,
+        probabilities: &'a mut Vec<f64>,
+    },
+}
+
+/// Target-side verification of a contiguous batch beginning with the last emitted token.
+pub trait SpeculativeTarget {
+    /// Width of one stochastic target-logit row.
+    fn vocabulary_size(&self) -> usize;
+
+    /// Produce one next-token prediction per input, optionally retaining logits and hidden rows.
+    fn verify_rows(
+        &mut self,
+        tokens: &[usize],
+        start: usize,
+        logits: bool,
+        hidden: bool,
+        out: &mut crate::VerifyBatchOutput,
+    ) -> Result<(), voltasass_runtime::RuntimeError>;
+
+    /// Commit the first `keep` inputs of the most recently verified batch. Zero discards the batch.
+    fn settle_rows(
+        &mut self,
+        start: usize,
+        keep: usize,
+        total: usize,
+    ) -> Result<(), voltasass_runtime::RuntimeError>;
+
+    /// Verify a proposal, sample its correction or bonus, and restore the accepted target prefix.
+    fn verify_proposal(
+        &mut self,
+        inputs: &[usize],
+        start: usize,
+        hidden: bool,
+        mode: VerificationMode<'_>,
+        out: &mut crate::VerifyBatchOutput,
+    ) -> Result<(usize, usize), Box<dyn Error>> {
+        let (_, draft) = inputs.split_first().ok_or("empty verification batch")?;
+        self.verify_rows(
+            inputs,
+            start,
+            matches!(mode, VerificationMode::Stochastic { .. }),
+            hidden,
+            out,
+        )?;
+        let result = match mode {
+            VerificationMode::Greedy if out.greedy_tokens.len() == inputs.len() => {
+                Ok(verify_greedy(draft, &out.greedy_tokens))
+            }
+            VerificationMode::Greedy => Err("mismatched greedy verification shape"),
+            VerificationMode::Stochastic {
+                sampler,
+                draft_probabilities,
+                probabilities,
+            } => out
+                .logits
+                .as_deref()
+                .ok_or("missing verify logits")
+                .and_then(|logits| {
+                    verify_distributions(
+                        draft,
+                        draft_probabilities,
+                        logits,
+                        self.vocabulary_size(),
+                        sampler,
+                        probabilities,
+                    )
+                }),
+        };
+        self.settle_rows(
+            start,
+            result.as_ref().map_or(0, |(accepted, _)| accepted + 1),
+            inputs.len(),
+        )?;
+        Ok(result?)
+    }
+}
+
+impl SpeculativeTarget for QwenModel {
+    fn vocabulary_size(&self) -> usize {
+        self.config().vocab_size
+    }
+
+    fn verify_rows(
+        &mut self,
+        tokens: &[usize],
+        start: usize,
+        logits: bool,
+        hidden: bool,
+        out: &mut crate::VerifyBatchOutput,
+    ) -> Result<(), voltasass_runtime::RuntimeError> {
+        self.verify_into(tokens, start, logits, hidden, out)
+    }
+    fn settle_rows(
+        &mut self,
+        start: usize,
+        keep: usize,
+        total: usize,
+    ) -> Result<(), voltasass_runtime::RuntimeError> {
+        let end = start.checked_add(keep).filter(|_| keep <= total).ok_or(
+            voltasass_runtime::RuntimeError::InvalidArg("invalid committed prefix"),
+        )?;
+        self.truncate_kv(end)
+    }
+}
+
 /// Speculative decoding strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SpeculativeMethod {
@@ -132,7 +244,8 @@ fn verify_distributions(
     vocab: usize, sampler: &mut Sampler, probs: &mut Vec<f64>,
 ) -> Result<(usize, usize), &'static str> {
     let k = draft.len();
-    if distributions.is_some_and(|q| q.len() != k) || target_logits.len() != (k + 1) * vocab {
+    if vocab == 0 || distributions.is_some_and(|q| q.len() != k)
+        || (k + 1).checked_mul(vocab) != Some(target_logits.len()) {
         return Err("mismatched speculative verification shapes");
     }
     for j in 0..k {
@@ -271,7 +384,6 @@ pub(crate) fn generate_with_callback(
     }
 
     let greedy = sampler.temperature == 0.0;
-    let vocab = target.config().vocab_size;
     let h = target.config().layer.hidden_size;
     let prompt_u32: Vec<u32> = prompt
         .iter()
@@ -359,7 +471,12 @@ pub(crate) fn generate_with_callback(
                 SpeculativeMethod::DraftModel { draft_tokens: k } => {
                     let dm = draft_model.as_deref_mut().unwrap();
                     if let Some((tok, sync_pos)) = draft_needs_sync.take() {
-                        dm.forward_hidden(tok, sync_pos)?;
+                        if greedy {
+                            // Advance the pending draft token through its Replay Graph.
+                            dm.forward_greedy(tok, sync_pos)?;
+                        } else {
+                            dm.forward_hidden(tok, sync_pos)?;
+                        }
                     }
                     dm.truncate_kv(pos)?;
                     let steps = k.min(max_k);
@@ -437,21 +554,25 @@ pub(crate) fn generate_with_callback(
         verify_in.push(last_token);
         verify_in.extend_from_slice(&draft_tokens);
 
-        target.verify_into(&verify_in, pos, !greedy, matches!(method, SpeculativeMethod::Mtp { .. }), &mut vout)?;
-
-        let draft_tokens = &verify_in[1..];
-        let (accepted, bonus) = if greedy {
-            verify_greedy(draft_tokens, &vout.greedy_tokens)
+        let distributions =
+            (!matches!(method, SpeculativeMethod::Ngram { .. })).then_some(draft_probs.as_slice());
+        let mode = if greedy {
+            VerificationMode::Greedy
         } else {
-            verify_distributions(
-                draft_tokens,
-                (!matches!(method, SpeculativeMethod::Ngram { .. })).then_some(draft_probs.as_slice()),
-                vout.logits.as_ref().unwrap(),
-                vocab,
-                &mut sampler,
-                &mut target_probs,
-            )?
+            VerificationMode::Stochastic {
+                sampler: &mut sampler,
+                draft_probabilities: distributions,
+                probabilities: &mut target_probs,
+            }
         };
+        let (accepted, bonus) = target.verify_proposal(
+            &verify_in,
+            pos,
+            matches!(method, SpeculativeMethod::Mtp { .. }),
+            mode,
+            &mut vout,
+        )?;
+        let draft_tokens = &verify_in[1..];
 
         if let Some(c) = controller.as_deref_mut() { c.observe(accepted, k); }
         stats.draft_tokens += k;
@@ -470,7 +591,6 @@ pub(crate) fn generate_with_callback(
         }
 
         let new_pos = pos + 1 + accepted;
-        target.truncate_kv(new_pos)?;
 
         if matches!(method, SpeculativeMethod::Mtp { .. }) {
             target.settle_mtp(&mtp_prefixes, pos, (accepted+1).min(k))?;

@@ -5,6 +5,7 @@ use voltasass_core::{
 use voltasass_pack::qpn::PI;
 use voltasass_toolchain::{cubin::emit_cubin, isa::*};
 pub(crate) mod hmma;
+pub(crate) mod multivec;
 pub(crate) use hmma::{build_hmma, build_hmma_small_m, build_hmma_tiled, select_hmma};
 pub use hmma::{build_w4a16_qpn_hmma_gemm_cubin, build_w4a16_qpn_hmma_small_m_cubin};
 

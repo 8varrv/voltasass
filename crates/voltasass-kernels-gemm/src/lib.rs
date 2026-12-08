@@ -1,5 +1,7 @@
 //! Native SM70 SASS W4A16 QPN GEMV / GEMM kernels.
 mod batched;
+mod multivec;
+pub use multivec::*;
 mod kernel;
 mod moe;
 pub use moe::*;

@@ -30,6 +30,9 @@ struct Op {
 }
 impl Op {
     fn run(&self, e: &DecodeEngine, args: &[u64]) -> R<()> {
+        self.run_rows(e, 1, args)
+    }
+    fn run_rows(&self, e: &DecodeEngine, m: usize, args: &[u64]) -> R<()> {
         let mut argv = [ptr::null_mut(); 9];
         for (dst, arg) in argv.iter_mut().zip(args) {
             *dst = ptr::from_ref(arg).cast_mut().cast();
@@ -37,7 +40,7 @@ impl Op {
         // These elementwise images accept only pointers. Their device storage is model-owned.
         unsafe {
             self.f.launch(
-                [self.blocks, 1, 1],
+                [self.blocks, 1, m as u32],
                 [self.threads, 1, 1],
                 0,
                 e.stream.as_raw(),
@@ -46,96 +49,89 @@ impl Op {
         }
     }
 }
-struct Scratch {
-    streams: DeviceBuffer,
-    norm: DeviceBuffer,
-    down: DeviceBuffer,
-    up: DeviceBuffer,
-    x: DeviceBuffer,
-    y: DeviceBuffer,
-    input: DeviceBuffer,
-    mix: DeviceBuffer,
-    q: DeviceBuffer,
-    k: DeviceBuffer,
-    v: DeviceBuffer,
-    lse: DeviceBuffer,
-    gates: DeviceBuffer,
-    params: DeviceBuffer,
-    ids: DeviceBuffer,
-    weights: DeviceBuffer,
-    router_logits: DeviceBuffer,
-    mid: DeviceBuffer,
-    partials: DeviceBuffer,
-    shared: DeviceBuffer,
-    shared_gate: DeviceBuffer,
-    ple: DeviceBuffer,
-    history: DeviceBuffer,
-    step: DeviceBuffer,
-    logits: DeviceBuffer,
-    tmp: DeviceBuffer,
-    winner: DeviceBuffer,
-}
-impl Scratch {
-    fn new(ctx: &CudaContext) -> R<Self> {
-        let a = |n: usize| ctx.alloc(n * 4);
-        Ok(Self {
-            streams: a(8192)?,
-            norm: a(8192)?,
-            down: a(288)?,
-            up: a(8192)?,
-            x: a(H)?,
-            y: a(H)?,
-            input: a(12288)?,
-            mix: a(4096)?,
-            q: a(8192)?,
-            k: a(512)?,
-            v: a(512)?,
-            lse: a(16)?,
-            gates: a(64)?,
-            params: a(64)?,
-            ids: a(8)?,
-            weights: a(8)?,
-            mid: a(8 * 512)?,
-            partials: a(8 * H)?,
-            shared: a(H)?,
-            shared_gate: a(1)?,
-            ple: a(H)?,
-            history: a(9 * 8192)?,
-            step: a(70)?,
-            router_logits: a(256)?,
-            logits: a(VOCAB)?,
-            tmp: a(512)?,
-            winner: a(2)?,
-        })
+// Each field is a contiguous candidate-major array with a fixed row stride.
+macro_rules! scratch {
+    ($($field:ident: $width:expr),+ $(,)?) => {
+        struct Scratch { $($field: DeviceBuffer),+ }
+        #[derive(Clone, Copy)]
+        struct Row { $($field: u64),+ }
+        impl Scratch {
+            fn new(ctx: &CudaContext) -> R<Self> { Self::batch(ctx, 1) }
+            fn batch(ctx: &CudaContext, m: usize) -> R<Self> {
+                Ok(Self { $($field: ctx.alloc(m * ($width) * 4)?),+ })
+            }
+            fn bytes(&self) -> usize { 0 $(+ self.$field.size_bytes())+ }
+            fn row(&self, j: usize) -> Row {
+                Row { $($field: self.$field.device_ptr() + (j * ($width) * 4) as u64),+ }
+            }
+        }
     }
 }
-struct VerifyRow {
-    s: Scratch,
-    // Each entry holds both the delta matrix and raw conv4 history.
-    before: Vec<DeviceBuffer>,
+scratch! {
+    streams: 8192,
+    norm: 8192,
+    down: 260,
+    up: 8192,
+    x: H,
+    y: H,
+    input: 12288,
+    mix: 4096,
+    q: 8192,
+    k: 512,
+    v: 512,
+    lse: 16,
+    gates: 64,
+    params: 64,
+    ids: 8,
+    weights: 8,
+    mid: 8 * 512,
+    partials: 8 * H,
+    shared: H,
+    shared_gate: 1,
+    ple: H,
+    history: 9 * 8192,
+    step: 70,
+    router_logits: 256,
+    logits: VOCAB,
+    tmp: 512,
+    winner: 2,
 }
 struct VerifyBatch {
-    rows: Vec<VerifyRow>,
+    graphs: [Option<CudaGraphExec>; 4],
+    rollback_graphs: [Option<CudaGraphExec>; 4],
+    scratch: Scratch,
+    before: Vec<DeviceBuffer>,
+    raw: DeviceBuffer,
+    params: DeviceBuffer,
     half: DeviceBuffer,
-    out: DeviceBuffer,
+    host_ple: PinnedUpload,
+    host_step: PinnedUpload,
+    m: usize,
 }
 impl VerifyBatch {
     fn new(ctx: &CudaContext, m: usize) -> R<Self> {
-        let rows = (0..m)
-            .map(|_| {
-                Ok(VerifyRow {
-                    s: Scratch::new(ctx)?,
-                    before: (0..30)
-                        .map(|_| ctx.alloc((STATE + 3 * 8192) * 4))
-                        .collect::<R<_>>()?,
-                })
-            })
-            .collect::<R<_>>()?;
         Ok(Self {
-            rows,
-            half: ctx.alloc(m * 12288 * 4)?,
-            out: ctx.alloc(m * VOCAB * 4)?,
+            graphs: Default::default(),
+            rollback_graphs: Default::default(),
+            scratch: Scratch::batch(ctx, m)?,
+            before: (0..30)
+                .map(|_| ctx.alloc((STATE + 3 * 8192) * 4))
+                .collect::<R<_>>()?,
+            raw: ctx.alloc(30 * m * 12288 * 4)?,
+            params: ctx.alloc(30 * m * 64 * 4)?,
+            half: ctx.alloc(m * H * 4)?,
+            host_ple: PinnedUpload::new(ctx, m * H * 4)?,
+            host_step: PinnedUpload::new(ctx, m * 70 * 4)?,
+            m,
         })
+    }
+    fn gdn_row(&self, layer: usize, j: usize) -> Row {
+        let slot = ((layer - layer / 4) * self.m + j) as u64;
+        Row {
+            input: self.raw.device_ptr() + slot * 12288 * 4,
+            params: self.params.device_ptr() + slot * 64 * 4,
+            ..self.scratch.row(j)
+        }
     }
 }
 enum Cache {
@@ -145,9 +141,11 @@ enum Cache {
 struct Kernels {
     point: HashMap<String, Op>,
     gem: HashMap<(usize, usize, bool), (CudaFunction, GemvLaunchConfig)>,
+    multivec: Vec<[CudaFunction; 4]>,
     hmma: CudaFunction,
     router_logits: CudaFunction,
     router_topk: CudaFunction,
+    candidate_experts: [CudaFunction; 4],
     paired: CudaFunction,
     down: CudaFunction,
     zero: CudaFunction,
@@ -170,6 +168,8 @@ pub struct Qwen4Run {
     pub graph_launches: usize,
 }
 pub struct Qwen4Model {
+    verify_workspace: Option<VerifyBatch>,
+    draft_workspace: Option<([Option<CudaGraphExec>; 2], Scratch)>,
     graph: Option<CudaGraphExec>,
     e: DecodeEngine,
     w: Qwen4Weights,
@@ -225,20 +225,57 @@ impl Qwen4Model {
             ops::embed_k16(),
             ops::mtp_embed_norm(),
             ops::mtp_hidden_norm(),
-            ops::hc_silu_div4(true),
-            ops::hc_silu_div4(false),
             ops::hc_stream_norm_4x2048(),
             ops::hc_read_collapse(),
             ops::hc_inject_norm(false),
             ops::ple_gate(),
             ops::ple_conv(true),
             ops::gdn_conv4_l2_gates(),
+            ops::gdn_conv4_with_output(true),
             ops::gdn_recurrence(),
+            ops::gdn_steps(2),
+            ops::gdn_steps(3),
+            ops::gdn_steps(4),
+            ops::gdn_steps(5),
             ops::gdn_output_norm(),
             ops::qsa_prep(capacity as u32),
+            ops::qsa_prepare(capacity as u32, true),
             ops::hc_inject_norm(true),
             ops::dot_rows(64, false),
         ] {
+            // Pitches are in FP32 words. A zero shares the parameter across rows.
+            let pitches: &[u32] = match k.manifest.name.as_str() {
+                "hc_read_collapse" => &[8192, 8192, 2048],
+                "qwen4_hc_inject_norm" => &[8192, 260, 2048, 0, 8192],
+                "qwen4_moe_reduce_hc_inject_norm" => &[8192, 260, 16384, 0, 8192, 8, 2048, 1],
+                "qwen4_beta_alpha" => &[2048, 0, 64],
+                "qwen4_gdn_output_norm" => &[4096, 4096, 0, 12288],
+                "hc_stream_norm_4x2048" => &[8192, 8192, 0],
+                "qwen4_embed" => &[0, 0, 70, 8192],
+                "qwen4_qsa_prep" => &[8192, 512, 512, 0, 0, 8192, 0, 0, 70],
+                _ => &[],
+            };
+            if !pitches.is_empty() {
+                let regs: Vec<_> = (0..k.manifest.params.len())
+                    .map(|i| 10 + 2 * i as u8)
+                    .collect();
+                let fields: Vec<_> = regs
+                    .iter()
+                    .copied()
+                    .zip(pitches.iter().copied())
+                    .filter(|&(_, pitch)| pitch != 0)
+                    .collect();
+                let image =
+                    ops::candidate_grid((k.manifest.clone(), k.cubin.clone()), &regs, &fields);
+                point.insert(
+                    format!("{}_batch", k.manifest.name),
+                    Op {
+                        f: load(image)?,
+                        blocks: k.blocks,
+                        threads: k.threads,
+                    },
+                );
+            }
             point.insert(
                 k.manifest.name.clone(),
                 Op {
@@ -305,9 +342,54 @@ impl Qwen4Model {
         let ops = Kernels {
             point,
             gem,
+            multivec: (2..=5)
+                .map(|m| {
+                    use voltasass_kernels_gemm::*;
+                    Ok([
+                        load(ops::multivec_image(
+                            build_w4a16_qpn_k32_multivec_cubin(m),
+                            false,
+                        ))?,
+                        load(ops::multivec_image(
+                            build_w4a16_qpn_k32_multivec_paired_swiglu_cubin(m),
+                            false,
+                        ))?,
+                        load(ops::multivec_image(
+                            build_w4a16_qpn_k32_multivec_hc_down_cubin(m),
+                            false,
+                        ))?,
+                        load(ops::multivec_image(
+                            build_w4a16_qpn_k32_multivec_cubin(m),
+                            true,
+                        ))?,
+                    ])
+                })
+                .collect::<R<_>>()?,
             hmma: load(voltasass_kernels_gemm::build_w4a16_qpn_k32_hmma_compensated_cubin())?,
             router_logits: load(build_qwen4_router_shared_gate_cubin())?,
             router_topk: load(build_moe_softmax_topk_f32_cubin(256, 8))?,
+            candidate_experts: [
+                load(ops::candidate_grid(
+                    build_qwen4_router_shared_gate_cubin(),
+                    &[2, 4, 6, 16, 18],
+                    &[(2, 2048), (6, 256), (18, 1)],
+                ))?,
+                load(ops::candidate_grid(
+                    build_moe_softmax_topk_f32_cubin(256, 8),
+                    &[2, 6, 8],
+                    &[(2, 256), (6, 8), (8, 8)],
+                ))?,
+                load(ops::candidate_grid(
+                    build_moe_k32_n8_indexed_cubin(true),
+                    &[2, 4, 6, 19, 20, 24, 21, 8, 10],
+                    &[(2, 2048), (6, 4096), (8, 8)],
+                ))?,
+                load(ops::candidate_grid(
+                    build_moe_k32_n8_indexed_cubin(false),
+                    &[2, 4, 6, 19, 20, 24, 21, 8, 10],
+                    &[(2, 4096), (6, 16384), (8, 8)],
+                ))?,
+            ],
             paired: load(build_moe_k32_n8_indexed_cubin(true))?,
             down: load(build_moe_k32_n8_indexed_cubin(false))?,
             zero: load(super::hybrid::ops::zero_state())?,
@@ -320,6 +402,8 @@ impl Qwen4Model {
         let resident_bytes = before.saturating_sub(ctx.memory_info()?.0);
         let host_ple_bytes = w.ple.size_bytes();
         Ok(Self {
+            verify_workspace: None,
+            draft_workspace: None,
             graph: None,
             e,
             w,
@@ -348,92 +432,80 @@ impl Qwen4Model {
         let k = w.columns as u32;
         launch_grid!(self.e,f,cfg.grid,cfg.block[0];x,w.buffer.device_ptr(),y,n,k,n.next_multiple_of(32)*k/2,k)
     }
-    fn hc(&self, s: &Scratch, w: &Weights, stem: &str, inject: bool, needs_norm: bool) -> R<()> {
+    fn hc(&self, s: &Row, w: &Weights, stem: &str, inject: bool, needs_norm: bool) -> R<()> {
         let p = DeviceBuffer::device_ptr;
         if needs_norm {
             self.op(
                 "hc_stream_norm_4x2048",
                 &[
-                    p(&s.streams),
-                    p(&s.norm),
+                    s.streams,
+                    s.norm,
                     p(&w[&format!("{stem}_norm.weight")].buffer),
                 ],
             )?;
         }
         let down = if inject { "down_inject" } else { "down" };
-        self.proj(
-            &w[&format!("{stem}_{down}.weight")],
-            p(&s.norm),
-            p(&s.down),
-            false,
-        )?;
-        self.proj(
-            &w[&format!("{stem}_up.weight")],
-            p(&s.down),
-            p(&s.up),
-            false,
-        )?;
-        self.op("hc_read_collapse", &[p(&s.norm), p(&s.up), p(&s.x)])
+        self.proj(&w[&format!("{stem}_{down}.weight")], s.norm, s.down, false)?;
+        self.proj(&w[&format!("{stem}_up.weight")], s.down, s.up, false)?;
+        self.op("hc_read_collapse", &[s.norm, s.up, s.x])
     }
-    fn ple(&self, s: &Scratch, w: &Weights) -> R<()> {
+    fn ple(&self, s: &Row, w: &Weights) -> R<()> {
+        self.proj(&w["ple_key.weight"], s.ple, s.up, false)?;
+        self.proj(&w["ple_value.weight"], s.ple, s.y, false)?;
+        self.ple_finish(s, w)
+    }
+    fn ple_finish(&self, s: &Row, w: &Weights) -> R<()> {
         let p = DeviceBuffer::device_ptr;
-        self.proj(&w["ple_key.weight"], p(&s.ple), p(&s.up), false)?;
-        self.proj(&w["ple_value.weight"], p(&s.ple), p(&s.y), false)?;
         self.op(
             "hc_stream_norm_4x2048",
-            &[p(&s.up), p(&s.up), p(&w["ple_norm_key.weight"].buffer)],
+            &[s.up, s.up, p(&w["ple_norm_key.weight"].buffer)],
         )?;
-        self.op("ple_gate", &[p(&s.up), p(&s.norm), p(&s.y), p(&s.input)])?;
+        self.op("ple_gate", &[s.up, s.norm, s.y, s.input])?;
         self.op(
             "hc_stream_norm_4x2048",
-            &[
-                p(&s.input),
-                p(&s.norm),
-                p(&w["ple_norm_conv.weight"].buffer),
-            ],
+            &[s.input, s.norm, p(&w["ple_norm_conv.weight"].buffer)],
         )?;
         let h = p(&self.s.history);
         self.op(
             "ple_conv_inject",
             &[
-                p(&s.streams),
-                p(&s.input),
-                p(&s.norm),
+                s.streams,
+                s.input,
+                s.norm,
                 h,
                 h,
                 h,
                 p(&w["ple_conv1d.weight"].buffer),
-                p(&s.step) + 12,
+                s.step + 12,
             ],
         )
     }
-    fn mixer(&self, s: &Scratch, w: &Weights, cache: &Cache) -> R<()> {
-        let p = DeviceBuffer::device_ptr;
-        let x = p(&s.x);
-        let input = p(&s.input);
-        let mix = p(&s.mix);
+    fn mixer(&self, s: &Row, w: &Weights, cache: &Cache) -> R<()> {
+        let x = s.x;
+        let input = s.input;
+        let mix = s.mix;
         match cache {
             Cache::Gdn(_) => self.proj(&w["attn_qkv_gate.weight"], x, input, false)?,
             Cache::Qsa(_, _) => {
                 self.proj(&w["attn_q.weight"], x, input, false)?;
-                self.proj(&w["attn_k.weight"], x, p(&s.k), false)?;
-                self.proj(&w["attn_v.weight"], x, p(&s.v), false)?;
+                self.proj(&w["attn_k.weight"], x, s.k, false)?;
+                self.proj(&w["attn_v.weight"], x, s.v, false)?;
             }
         }
         let out = self.mix_state(s, w, cache)?;
-        self.proj(&w[out], mix, p(&s.y), false)
+        self.proj(&w[out], mix, s.y, false)
     }
-    fn mix_state(&self, s: &Scratch, w: &Weights, cache: &Cache) -> R<&'static str> {
+    fn mix_state(&self, s: &Row, w: &Weights, cache: &Cache) -> R<&'static str> {
         let p = DeviceBuffer::device_ptr;
-        let x = p(&s.x);
-        let input = p(&s.input);
-        let mix = p(&s.mix);
+        let x = s.x;
+        let input = s.input;
+        let mix = s.mix;
         let wp = |name: &str| p(&w[name].buffer);
         Ok(match cache {
             Cache::Gdn(state) => {
                 self.op(
                     "qwen4_beta_alpha",
-                    &[x, wp("ssm_beta_alpha.weight"), p(&s.params)],
+                    &[x, wp("ssm_beta_alpha.weight"), s.params],
                 )?;
                 self.op(
                     "qwen4_gdn_conv4_l2_gates",
@@ -441,13 +513,13 @@ impl Qwen4Model {
                         input,
                         wp("ssm_conv1d.weight"),
                         p(state) + (STATE * 4) as u64,
-                        p(&s.params),
+                        s.params,
                         wp("ssm_a"),
                         wp("ssm_dt.bias"),
-                        p(&s.gates),
+                        s.gates,
                     ],
                 )?;
-                self.op("qwen4_gdn_recurrence", &[input, p(&s.gates), p(state), mix])?;
+                self.op("qwen4_gdn_recurrence", &[input, s.gates, p(state), mix])?;
                 self.op(
                     "qwen4_gdn_output_norm",
                     &[mix, mix, wp("ssm_norm.weight"), input + 8192 * 4],
@@ -459,25 +531,25 @@ impl Qwen4Model {
                     "qwen4_qsa_prep",
                     &[
                         input,
-                        p(&s.k),
-                        p(&s.v),
+                        s.k,
+                        s.v,
                         wp("attn_q_norm.weight"),
                         wp("attn_k_norm.weight"),
-                        p(&s.q),
+                        s.q,
                         p(kc),
                         p(vc),
-                        p(&s.step),
+                        s.step,
                     ],
                 )?;
                 unsafe {
                     self.ops.attn.launch_with_gate(
                         &self.e.stream,
-                        p(&s.q),
+                        s.q,
                         p(kc),
                         p(vc),
                         mix,
-                        p(&s.lse),
-                        p(&s.step) + 8,
+                        s.lse,
+                        s.step + 8,
                         self.ops.splits,
                         0.0625,
                         Some(input),
@@ -487,73 +559,77 @@ impl Qwen4Model {
             }
         })
     }
-    fn indexed(&self, s: &Scratch, w: &Weights) -> R<()> {
+    fn indexed(&self, s: &Row, w: &Weights, m: usize) -> R<()> {
         let p = DeviceBuffer::device_ptr;
-        let x = p(&s.x);
-        let ids = p(&s.ids);
-        let weights = p(&s.weights);
-        let rlogits = p(&s.router_logits);
-        launch!(self.e,self.ops.router_logits,257,128;x,p(&w["ffn_gate_inp.weight"].buffer),rlogits,p(&w["ffn_gate_inp_shexp.weight"].buffer),p(&s.shared_gate))?;
-        launch!(self.e,self.ops.router_topk,1,256;rlogits,ids,weights)?;
-        for (name, kernel, src, dst) in [
-            ("ffn_gate_exps.weight", &self.ops.paired, x, p(&s.mid)),
-            (
-                "ffn_down_exps.weight",
+        let x = s.x;
+        let ids = s.ids;
+        let weights = s.weights;
+        let rlogits = s.router_logits;
+        let [router, topk, paired, down] = if m == 1 {
+            [
+                &self.ops.router_logits,
+                &self.ops.router_topk,
+                &self.ops.paired,
                 &self.ops.down,
-                p(&s.mid),
-                p(&s.partials),
-            ),
+            ]
+        } else {
+            self.ops.candidate_experts.each_ref()
+        };
+        launch_grid!(self.e,router,[257,1,m as u32],128;x,p(&w["ffn_gate_inp.weight"].buffer),rlogits,p(&w["ffn_gate_inp_shexp.weight"].buffer),s.shared_gate)?;
+        launch_grid!(self.e,topk,[1,1,m as u32],256;rlogits,ids,weights)?;
+        for (name, kernel, src, dst) in [
+            ("ffn_gate_exps.weight", paired, x, s.mid),
+            ("ffn_down_exps.weight", down, s.mid, s.partials),
         ] {
             let weight = &w[name];
             let n = weight.rows as u32;
             let k = weight.columns as u32;
-            launch_grid!(self.e,kernel,[4*n.div_ceil(32),8,1],128;src,p(&weight.buffer),dst,n,k,n*k/2,k,ids,weight.expert_stride_bytes as u64)?;
+            launch_grid!(self.e,kernel,[4*n.div_ceil(32),8,m as u32],128;src,p(&weight.buffer),dst,n,k,n*k/2,k,ids,weight.expert_stride_bytes as u64)?;
         }
         Ok(())
     }
-    fn moe(&self, s: &Scratch, w: &Weights, next_gamma: &Weight) -> R<()> {
-        let p = DeviceBuffer::device_ptr;
-        let x = p(&s.x);
-        self.indexed(s, w)?;
-        self.proj(&w["ffn_gate_shexp.weight"], x, p(&s.mid), true)?;
-        self.proj(&w["ffn_down_shexp.weight"], p(&s.mid), p(&s.shared), false)?;
+    fn moe(&self, s: &Row, w: &Weights, next_gamma: &Weight) -> R<()> {
+        let x = s.x;
+        self.indexed(s, w, 1)?;
+        self.proj(&w["ffn_gate_shexp.weight"], x, s.mid, true)?;
+        self.proj(&w["ffn_down_shexp.weight"], s.mid, s.shared, false)?;
         self.finish_moe(s, next_gamma)
     }
-    fn finish_moe(&self, s: &Scratch, next_gamma: &Weight) -> R<()> {
+    fn finish_moe(&self, s: &Row, next_gamma: &Weight) -> R<()> {
         let p = DeviceBuffer::device_ptr;
-        let weights = p(&s.weights);
+        let weights = s.weights;
         self.op(
             "qwen4_moe_reduce_hc_inject_norm",
             &[
-                p(&s.streams),
-                p(&s.down) + 1024,
-                p(&s.partials),
+                s.streams,
+                s.down + 1024,
+                s.partials,
                 p(&next_gamma.buffer),
-                p(&s.norm),
+                s.norm,
                 weights,
-                p(&s.shared),
-                p(&s.shared_gate),
+                s.shared,
+                s.shared_gate,
             ],
         )
     }
-    fn embed(&self, s: &Scratch) -> R<()> {
+    fn embed(&self, s: &Row) -> R<()> {
         let p = DeviceBuffer::device_ptr;
         let emb = p(&self.w.global["token_embd.weight"].buffer);
         self.op(
             "qwen4_embed",
-            &[emb, emb + (H * VOCAB / 2) as u64, p(&s.step), p(&s.streams)],
+            &[emb, emb + (H * VOCAB / 2) as u64, s.step, s.streams],
         )
     }
-    fn inject(&self, s: &Scratch, w: &Weights) -> R<()> {
+    fn inject(&self, s: &Row, w: &Weights) -> R<()> {
         let p = DeviceBuffer::device_ptr;
         self.op(
             "qwen4_hc_inject_norm",
             &[
-                p(&s.streams),
-                p(&s.down) + 1024,
-                p(&s.y),
+                s.streams,
+                s.down + 1024,
+                s.y,
                 p(&w["hc_ffn_norm.weight"].buffer),
-                p(&s.norm),
+                s.norm,
             ],
         )
     }
@@ -565,8 +641,7 @@ impl Qwen4Model {
         }
     }
     fn forward(&self, head: bool) -> R<()> {
-        let s = &self.s;
-        let p = DeviceBuffer::device_ptr;
+        let s = &self.s.row(0);
         self.embed(s)?;
         for (i, (w, cache)) in self.w.layers.iter().zip(&self.caches).enumerate() {
             if i == 1 {
@@ -581,13 +656,8 @@ impl Qwen4Model {
         }
         if head {
             self.hc(s, &self.w.global, "output_hc", false, false)?;
-            self.proj(
-                &self.w.global["output.weight"],
-                p(&s.x),
-                p(&s.logits),
-                false,
-            )?;
-            self.e.reduce(&s.logits, &s.tmp, &s.winner)?;
+            self.proj(&self.w.global["output.weight"], s.x, s.logits, false)?;
+            self.e.reduce(&self.s.logits, &self.s.tmp, &self.s.winner)?;
         }
         Ok(())
     }
@@ -595,65 +665,52 @@ impl Qwen4Model {
         launch!(self.e,self.e.copy,n.div_ceil(128),128;from,to,n)
     }
 
-    // Each input is independently staged as binary16. The entire M-by-N
-    // result comes from a single CTA grid over the existing packed weights.
     fn batch_proj(
         &self,
-        batch: &VerifyBatch,
+        b: &VerifyBatch,
         m: usize,
         w: &Weight,
-        src: fn(&Scratch) -> &DeviceBuffer,
-        dst: fn(&Scratch) -> &DeviceBuffer,
+        src: u64,
+        dst: u64,
+        stride: u32,
         paired: bool,
     ) -> R<()> {
-        let k = w.columns as u32;
         let n = w.rows as u32;
-        let packed_n = n.next_multiple_of(32);
-        let half = batch.half.device_ptr();
-        let out = batch.out.device_ptr();
-        for (j, row) in batch.rows[..m].iter().enumerate() {
-            prefill::layout(
-                &self.e,
-                &self.e.batch.half,
-                src(&row.s).device_ptr(),
-                half + (j * w.columns * 2) as u64,
-                [0; 2],
-                [k, 1, 1],
-                [0; 2],
-                [0; 2],
-            )?;
-            prefill::layout(
-                &self.e,
-                &self.e.batch.tail,
-                src(&row.s).device_ptr(),
-                half + ((m + j) * w.columns * 2) as u64,
-                [0; 2],
-                [k, 1, 1],
-                [0; 2],
-                [0; 2],
-            )?;
-        }
-        launch_grid!(self.e,self.ops.hmma,[packed_n/32,1,1],256;half,w.buffer.device_ptr(),out,m as u32,packed_n,k,packed_n*k/2)?;
-        for (j, row) in batch.rows[..m].iter().enumerate() {
-            let result = out + (j * packed_n as usize * 4) as u64;
-            let dest = dst(&row.s).device_ptr();
-            if paired {
+        let k = w.columns as u32;
+        let tiles = n.div_ceil(32);
+        let cb = tiles * 32 * k / 2;
+        if m >= 4 && (w.rows == VOCAB || w.rows == 12288) {
+            let half = b.half.device_ptr();
+            for (f, to) in [
+                (&self.e.batch.half, half),
+                (&self.e.batch.tail, half + (m * w.columns * 2) as u64),
+            ] {
                 prefill::layout(
                     &self.e,
-                    &self.e.batch.silu,
-                    result,
-                    dest,
+                    f,
+                    src,
+                    to,
                     [0; 2],
-                    [n / 2, 1, 1],
-                    [0; 2],
-                    [0; 2],
+                    [k, m as u32, 1],
+                    [stride, 0],
+                    [k, 0],
                 )?;
-            } else {
-                self.copy_words(result, dest, n)?;
             }
+            return launch_grid!(self.e,self.ops.hmma,[tiles,1,1],256;half,w.buffer.device_ptr(),dst,m as u32,n,k,cb);
         }
-        Ok(())
+        let (idx, blocks, threads) = if k == 8192 && matches!(n, 256 | 260) {
+            (2, tiles * 8, 256)
+        } else if stride != k {
+            (3, tiles, 256)
+        } else if paired {
+            (1, tiles * 2, 128)
+        } else {
+            (0, tiles, 256)
+        };
+        let f = &self.ops.multivec[m - 2][idx];
+        launch_grid!(self.e,f,[blocks,1,1],threads;src,w.buffer.device_ptr(),dst,n,stride,cb,k)
     }
+
     fn batch_hc(
         &self,
         b: &VerifyBatch,
@@ -663,128 +720,233 @@ impl Qwen4Model {
         inject: bool,
         norm: bool,
     ) -> R<()> {
-        let p = DeviceBuffer::device_ptr;
-        let rows = &b.rows[..m];
+        let s = b.scratch.row(0);
+        let down = if inject { "down_inject" } else { "down" };
         if norm {
-            for VerifyRow { s, .. } in rows {
-                self.op(
-                    "hc_stream_norm_4x2048",
-                    &[
-                        p(&s.streams),
-                        p(&s.norm),
-                        p(&w[&format!("{stem}_norm.weight")].buffer),
-                    ],
-                )?;
-            }
-        }
-        let suffix = if inject { "down_inject" } else { "down" };
-        self.batch_proj(
-            b,
-            m,
-            &w[&format!("{stem}_{suffix}.weight")],
-            |s| &s.norm,
-            |s| &s.down,
-            false,
-        )?;
-        for row in rows {
-            self.op(
-                if inject {
-                    "hc_down_inject_div4"
-                } else {
-                    "hc_silu_div4"
-                },
-                &[p(&row.s.down)],
+            self.ops.point["hc_stream_norm_4x2048_batch"].run_rows(
+                &self.e,
+                m,
+                &[
+                    s.streams,
+                    s.norm,
+                    w[&format!("{stem}_norm.weight")].buffer.device_ptr(),
+                ],
             )?;
         }
         self.batch_proj(
             b,
             m,
-            &w[&format!("{stem}_up.weight")],
-            |s| &s.down,
-            |s| &s.up,
+            &w[&format!("{stem}_{down}.weight")],
+            s.norm,
+            s.down,
+            8192,
             false,
         )?;
-        for VerifyRow { s, .. } in rows {
-            self.op("hc_read_collapse", &[p(&s.norm), p(&s.up), p(&s.x)])?;
-        }
-        Ok(())
+        self.batch_proj(
+            b,
+            m,
+            &w[&format!("{stem}_up.weight")],
+            s.down,
+            s.up,
+            if inject { 260 } else { 256 },
+            false,
+        )?;
+        self.ops.point["hc_read_collapse_batch"].run_rows(&self.e, m, &[s.norm, s.up, s.x])
+    }
+    fn filter_gdn(&self, r: &Row, w: &Weights, state: &DeviceBuffer) -> R<()> {
+        let wp = |name: &str| w[name].buffer.device_ptr();
+        self.op(
+            "qwen4_gdn_conv4_tape",
+            &[
+                r.input,
+                wp("ssm_conv1d.weight"),
+                state.device_ptr() + (STATE * 4) as u64,
+                r.params,
+                wp("ssm_a"),
+                wp("ssm_dt.bias"),
+                r.gates,
+                r.q,
+            ],
+        )
+    }
+    fn gdn_sequence(&self, b: &VerifyBatch, m: usize, state: &DeviceBuffer) -> R<()> {
+        let r = b.scratch.row(0);
+        let name = if m == 1 {
+            "qwen4_gdn_recurrence".to_owned()
+        } else {
+            format!("qwen4_gdn_recurrence_{m}")
+        };
+        self.op(&name, &[r.q, r.gates, state.device_ptr(), r.mix])
     }
     fn verify_batch(&self, b: &VerifyBatch, m: usize) -> R<()> {
-        let rows = &b.rows[..m];
-        for row in rows {
-            self.embed(&row.s)?;
-        }
+        let s = b.scratch.row(0);
+        let emb = self.w.global["token_embd.weight"].buffer.device_ptr();
+        self.ops.point["qwen4_embed_batch"].run_rows(
+            &self.e,
+            m,
+            &[emb, emb + (H * VOCAB / 2) as u64, s.step, s.streams],
+        )?;
         for (i, (w, cache)) in self.w.layers.iter().zip(&self.caches).enumerate() {
+            let proj = |name: &str, src, dst, paired| {
+                let weight = &w[name];
+                self.batch_proj(b, m, weight, src, dst, weight.columns as u32, paired)
+            };
             if i == 1 {
-                for row in rows {
-                    self.s.history.copy_on(&row.s.history, &self.e.stream)?;
-                    self.ple(&row.s, w)?;
+                proj("ple_key.weight", s.ple, s.up, false)?;
+                proj("ple_value.weight", s.ple, s.y, false)?;
+                for j in 0..m {
+                    let r = b.scratch.row(j);
+                    if j > 0 {
+                        self.copy_words(self.s.history.device_ptr(), r.history, 9 * 8192)?;
+                    }
+                    self.ple_finish(&r, w)?;
                 }
             }
             self.batch_hc(b, m, w, "hc_attn", true, i <= 1)?;
-            let proj =
-                |name: &str,
-                 src: fn(&Scratch) -> &DeviceBuffer,
-                 dst: fn(&Scratch) -> &DeviceBuffer,
-                 paired| self.batch_proj(b, m, &w[name], src, dst, paired);
-            let out = match cache {
-                Cache::Gdn(_) => {
-                    proj("attn_qkv_gate.weight", |s| &s.x, |s| &s.input, false)?;
-                    "ssm_out.weight"
+            match cache {
+                Cache::Gdn(state) => {
+                    state.copy_on(&b.before[i - i / 4], &self.e.stream)?;
+                    proj("attn_qkv_gate.weight", s.x, b.gdn_row(i, 0).input, false)?;
+                    let first = b.gdn_row(i, 0);
+                    self.ops.point["qwen4_beta_alpha_batch"].run_rows(
+                        &self.e,
+                        m,
+                        &[
+                            s.x,
+                            w["ssm_beta_alpha.weight"].buffer.device_ptr(),
+                            first.params,
+                        ],
+                    )?;
+                    for j in 0..m {
+                        self.filter_gdn(&b.gdn_row(i, j), w, state)?;
+                    }
+                    self.gdn_sequence(b, m, state)?;
+                    self.ops.point["qwen4_gdn_output_norm_batch"].run_rows(
+                        &self.e,
+                        m,
+                        &[
+                            s.mix,
+                            s.mix,
+                            w["ssm_norm.weight"].buffer.device_ptr(),
+                            first.input + 8192 * 4,
+                        ],
+                    )?;
+                    proj("ssm_out.weight", s.mix, s.y, false)?;
                 }
-                Cache::Qsa(_, _) => {
-                    proj("attn_q.weight", |s| &s.x, |s| &s.input, false)?;
-                    proj("attn_k.weight", |s| &s.x, |s| &s.k, false)?;
-                    proj("attn_v.weight", |s| &s.x, |s| &s.v, false)?;
-                    "attn_output.weight"
+                Cache::Qsa(kc, vc) => {
+                    proj("attn_q.weight", s.x, s.input, false)?;
+                    proj("attn_k.weight", s.x, s.k, false)?;
+                    proj("attn_v.weight", s.x, s.v, false)?;
+                    self.ops.point["qwen4_qsa_prep_batch"].run_rows(
+                        &self.e,
+                        m,
+                        &[
+                            s.input,
+                            s.k,
+                            s.v,
+                            w["attn_q_norm.weight"].buffer.device_ptr(),
+                            w["attn_k_norm.weight"].buffer.device_ptr(),
+                            s.q,
+                            kc.device_ptr(),
+                            vc.device_ptr(),
+                            s.step,
+                        ],
+                    )?;
+                    for j in 0..m {
+                        let r = b.scratch.row(j);
+                        // All candidate K/V slots are ready. Each row supplies its own causal length.
+                        unsafe {
+                            self.ops.attn.launch_with_gate(
+                                &self.e.stream,
+                                r.q,
+                                kc.device_ptr(),
+                                vc.device_ptr(),
+                                r.mix,
+                                r.lse,
+                                r.step + 8,
+                                self.ops.splits,
+                                0.0625,
+                                Some(s.input + (j * 8192 * 4) as u64),
+                            )?;
+                        }
+                    }
+                    proj("attn_output.weight", s.mix, s.y, false)?;
                 }
-            };
-            for row in rows {
-                if let Cache::Gdn(state) = cache {
-                    state.copy_on(&row.before[i - i / 4], &self.e.stream)?;
-                }
-                self.mix_state(&row.s, w, cache)?;
             }
-            proj(out, |s| &s.mix, |s| &s.y, false)?;
-            for row in rows {
-                self.inject(&row.s, w)?;
-            }
+            self.ops.point["qwen4_hc_inject_norm_batch"].run_rows(
+                &self.e,
+                m,
+                &[
+                    s.streams,
+                    s.down + 1024,
+                    s.y,
+                    w["hc_ffn_norm.weight"].buffer.device_ptr(),
+                    s.norm,
+                ],
+            )?;
             self.batch_hc(b, m, w, "hc_ffn", true, false)?;
-            for row in rows {
-                self.indexed(&row.s, w)?;
-            }
-            proj("ffn_gate_shexp.weight", |s| &s.x, |s| &s.mid, true)?;
-            proj("ffn_down_shexp.weight", |s| &s.mid, |s| &s.shared, false)?;
-            for row in rows {
-                self.finish_moe(&row.s, self.next_gamma(i))?;
-            }
+            self.indexed(&s, w, m)?;
+            // Indexed experts have finished reading mid. Reuse its prefix for
+            // the tightly packed 512-column shared expert.
+            proj("ffn_gate_shexp.weight", s.x, s.mid, true)?;
+            proj("ffn_down_shexp.weight", s.mid, s.shared, false)?;
+            self.ops.point["qwen4_moe_reduce_hc_inject_norm_batch"].run_rows(
+                &self.e,
+                m,
+                &[
+                    s.streams,
+                    s.down + 1024,
+                    s.partials,
+                    self.next_gamma(i).buffer.device_ptr(),
+                    s.norm,
+                    s.weights,
+                    s.shared,
+                    s.shared_gate,
+                ],
+            )?;
         }
         self.batch_hc(b, m, &self.w.global, "output_hc", false, false)?;
         self.batch_proj(
             b,
             m,
             &self.w.global["output.weight"],
-            |s| &s.x,
-            |s| &s.logits,
+            s.x,
+            s.logits,
+            H as u32,
             false,
         )?;
-        for VerifyRow { s, .. } in rows {
-            self.e.reduce(&s.logits, &s.tmp, &s.winner)?;
+        let n = VOCAB as u32;
+        let blocks = crate::argmax::blocks(n);
+        let stride = blocks * 32;
+        for j in 0..m {
+            let r = b.scratch.row(j);
+            launch!(self.e,self.e.arg_tiles,blocks,32;r.logits,r.tmp,n,stride,n.div_ceil(stride))?;
+            launch!(self.e,self.e.arg_final,1,32;r.tmp,r.winner,blocks,32u32,blocks.div_ceil(32))?;
         }
         Ok(())
     }
-    fn rollback(&self, row: &VerifyRow) -> R<()> {
-        row.s.history.copy_on(&self.s.history, &self.e.stream)?;
+    fn rollback(&self, b: &VerifyBatch, committed: usize) -> R<()> {
+        self.copy_words(
+            b.scratch.row(committed).history,
+            self.s.history.device_ptr(),
+            9 * 8192,
+        )?;
         for (i, cache) in self.caches.iter().enumerate() {
             if let Cache::Gdn(state) = cache {
-                row.before[i - i / 4].copy_on(state, &self.e.stream)?;
+                b.before[i - i / 4].copy_on(state, &self.e.stream)?;
+                for j in 0..committed {
+                    self.filter_gdn(&b.gdn_row(i, j), &self.w.layers[i], state)?;
+                }
+                self.gdn_sequence(b, committed, state)?;
             }
         }
-        // Both attention kernels use the position and visible length in step.
-        // The next committed position overwrites the first discarded KV slot.
         Ok(())
     }
     fn mtp(&self, s: &Scratch, previous: u64, head: bool) -> R<()> {
+        self.mtp_at_step(s, previous, head, s.step.device_ptr())
+    }
+    fn mtp_at_step(&self, s: &Scratch, previous: u64, head: bool, step: u64) -> R<()> {
+        let row = Row { step, ..s.row(0) };
         let w = self
             .w
             .mtp
@@ -796,7 +958,7 @@ impl Qwen4Model {
             "mtp_hidden_norm",
             &[previous, p(&s.norm), p(&w["nextn.hnorm.weight"].buffer)],
         )?;
-        self.embed(s)?;
+        self.embed(&row)?;
         self.op(
             "mtp_embed_norm",
             &[
@@ -815,22 +977,35 @@ impl Qwen4Model {
                 false,
             )?;
         }
-        self.hc(s, w, "hc_attn", true, true)?;
-        self.mixer(s, w, self.mtp_cache.as_ref().unwrap())?;
-        self.inject(s, w)?;
-        self.hc(s, w, "hc_ffn", true, false)?;
-        self.moe(s, w, &w["nextn.hc_head_norm.weight"])?;
-        if head {
-            self.hc(s, w, "nextn.hc_head", false, false)?;
-            self.proj(
-                &self.w.global["output.weight"],
-                p(&s.x),
-                p(&s.logits),
-                false,
-            )?;
-            self.e.reduce(&s.logits, &s.tmp, &s.winner)?;
+        self.hc(&row, w, "hc_attn", true, true)?;
+        if !head {
+            let Some(Cache::Qsa(kc, vc)) = self.mtp_cache.as_ref() else {
+                return Err(RuntimeError::InvalidArg("MTP QSA cache required"));
+            };
+            self.proj(&w["attn_k.weight"], row.x, row.k, false)?;
+            self.proj(&w["attn_v.weight"], row.x, row.v, false)?;
+            return self.op(
+                "qwen4_qsa_kv",
+                &[
+                    row.input,
+                    row.k,
+                    row.v,
+                    p(&w["attn_q_norm.weight"].buffer),
+                    p(&w["attn_k_norm.weight"].buffer),
+                    row.q,
+                    p(kc),
+                    p(vc),
+                    step,
+                ],
+            );
         }
-        Ok(())
+        self.mixer(&row, w, self.mtp_cache.as_ref().unwrap())?;
+        self.inject(&row, w)?;
+        self.hc(&row, w, "hc_ffn", true, false)?;
+        self.moe(&row, w, &w["nextn.hc_head_norm.weight"])?;
+        self.hc(&row, w, "nextn.hc_head", false, false)?;
+        self.proj(&self.w.global["output.weight"], row.x, row.logits, false)?;
+        self.e.reduce(&s.logits, &s.tmp, &s.winner)
     }
     fn step(&self, token: usize, pos: usize) -> [u32; 70] {
         Self::make_step(self.w.rope_freq_base, token, pos)
@@ -912,22 +1087,33 @@ impl Qwen4Model {
         {
             return Err("invalid Qwen4 request length or token".into());
         }
-        let free = self.e.ctx.memory_info()?.0;
         let mut batch = if k > 0 {
-            Some(VerifyBatch::new(&self.e.ctx, k + 1)?)
+            Some(match self.verify_workspace.take() {
+                Some(b) => b,
+                None => VerifyBatch::new(&self.e.ctx, 5)?,
+            })
         } else {
             None
         };
-        let mut draft = if matches!(method, SpeculativeMethod::Mtp { .. }) {
-            Some(Scratch::new(&self.e.ctx)?)
+        let (mut draft_graphs, mut draft) = if matches!(method, SpeculativeMethod::Mtp { .. }) {
+            let (graphs, s) = match self.draft_workspace.take() {
+                Some(pair) => pair,
+                None => (Default::default(), Scratch::new(&self.e.ctx)?),
+            };
+            (graphs, Some(s))
         } else {
-            None
+            (Default::default(), None)
         };
-        let workspace_bytes = free.saturating_sub(self.e.ctx.memory_info()?.0);
         let start = Instant::now();
         let mut run = Qwen4Run::default();
         let zero = |b: &DeviceBuffer| launch!(self.e,self.ops.zero,(b.size_bytes()/2048)as u32,128;b.device_ptr());
-        run.workspace_bytes = workspace_bytes;
+        run.workspace_bytes = batch.as_ref().map_or(0, |b| {
+            b.before.iter().map(DeviceBuffer::size_bytes).sum::<usize>()
+                + b.raw.size_bytes()
+                + b.params.size_bytes()
+                + b.half.size_bytes()
+                + b.scratch.bytes()
+        }) + draft.as_ref().map_or(0, Scratch::bytes);
         zero(&self.s.history)?;
         if draft.is_some() {
             zero(&self.s.streams)?;
@@ -957,7 +1143,9 @@ impl Qwen4Model {
             let step = self.step(token as usize, pos);
             if let Some(d) = draft.as_mut() {
                 self.e.stream.synchronize()?;
-                d.step.copy_from(&step)?;
+                unsafe {
+                    self.host_step.enqueue(&step, &d.step, &self.e.stream)?;
+                }
                 self.mtp(d, self.s.streams.device_ptr(), false)?;
             }
             // The previous iteration completed its transfer before these staging buffers are reused.
@@ -977,9 +1165,13 @@ impl Qwen4Model {
                 }
             }
         }
+        let mut repair_graphs: [Option<CudaGraphExec>; 4] = Default::default();
         if let Some(b) = batch.as_mut() {
             let mut ids = prompt.to_vec();
             ids.push(run.tokens[0]);
+            let mut histories = Vec::with_capacity(k + 1);
+            let mut embeddings = Vec::with_capacity((k + 1) * H);
+            let mut positions = Vec::with_capacity((k + 1) * 70);
             while run.tokens.len() < count {
                 let pos = ids.len() - 1;
                 let last = ids[pos];
@@ -995,8 +1187,20 @@ impl Qwen4Model {
                         let mut previous = self.s.streams.device_ptr();
                         let mut token = last;
                         for j in 0..limit {
-                            d.step.copy_from(&self.step(token, pos + j))?;
-                            self.mtp(d, previous, true)?;
+                            let step = self.step(token, pos + j);
+                            // winner() or the preceding target step completed the previous upload.
+                            unsafe {
+                                self.host_step.enqueue(&step, &d.step, &self.e.stream)?;
+                            }
+                            let idx = usize::from(j != 0);
+                            let mut graph = draft_graphs[idx].take();
+                            let result =
+                                segment(&self.e.stream, self.enabled.then_some(&mut graph), || {
+                                    self.mtp(d, previous, true)
+                                });
+                            draft_graphs[idx] = graph;
+                            result?;
+                            run.graph_launches += usize::from(self.enabled);
                             token = self.winner(d)?;
                             proposed.push(token);
                             previous = d.streams.device_ptr();
@@ -1008,21 +1212,28 @@ impl Qwen4Model {
                 run.draft += t.elapsed();
                 let verify_start = Instant::now();
                 let m = proposals.len() + 1;
-                let mut histories = Vec::with_capacity(m);
+                histories.clear();
+                embeddings.clear();
+                positions.clear();
                 for (j, token) in std::iter::once(last)
                     .chain(proposals.iter().copied())
                     .enumerate()
                 {
                     histories.push(history);
                     let lexical = self.lexical(&mut history, token as u32, &mut run);
-                    let s = if m == 1 {
-                        &mut self.s
-                    } else {
-                        &mut b.rows[j].s
-                    };
-                    s.ple.copy_from(&lexical)?;
-                    let step = Self::make_step(self.w.rope_freq_base, token, pos + j);
-                    s.step.copy_from(&step)?;
+                    embeddings.extend_from_slice(&lexical);
+                    positions.extend_from_slice(&Self::make_step(
+                        self.w.rope_freq_base,
+                        token,
+                        pos + j,
+                    ));
+                }
+                // The preceding round synchronized before these staging buffers are reused.
+                let dest = if m == 1 { &self.s } else { &b.scratch };
+                unsafe {
+                    b.host_ple.enqueue(&embeddings, &dest.ple, &self.e.stream)?;
+                    b.host_step
+                        .enqueue(&positions, &dest.step, &self.e.stream)?;
                 }
                 if m == 1 {
                     self.target_step(true, &mut run)?;
@@ -1030,10 +1241,21 @@ impl Qwen4Model {
                     ids.push(token);
                     run.tokens.push(token);
                 } else {
-                    self.verify_batch(b, m)?;
+                    let mut graph = b.graphs[m - 2].take();
+                    let result =
+                        segment(&self.e.stream, self.enabled.then_some(&mut graph), || {
+                            self.verify_batch(b, m)
+                        });
+                    b.graphs[m - 2] = graph;
+                    result?;
+                    run.graph_launches += usize::from(self.enabled);
+                    self.e.stream.synchronize()?;
+                    let mut winners = [0u32; 10];
+                    b.scratch.winner.copy_to(&mut winners[..2 * m])?;
                     let mut committed = 0;
-                    for (j, row) in b.rows[..m].iter().enumerate() {
-                        let token = self.winner(&row.s)?;
+                    for (j, pair) in winners[..2 * m].chunks_exact(2).enumerate() {
+                        let token = pair[0] as usize;
+                        require(token < VOCAB, "invalid Qwen4 batch argmax")?;
                         run.tokens.push(token);
                         ids.push(token);
                         committed += 1;
@@ -1043,22 +1265,42 @@ impl Qwen4Model {
                     }
                     run.accepted += committed - 1;
                     if committed < m {
-                        self.rollback(&b.rows[committed])?;
+                        let mut graph = b.rollback_graphs[committed - 1].take();
+                        let result =
+                            segment(&self.e.stream, self.enabled.then_some(&mut graph), || {
+                                self.rollback(b, committed)
+                            });
+                        b.rollback_graphs[committed - 1] = graph;
+                        result?;
+                        run.graph_launches += usize::from(self.enabled);
                         history = histories[committed];
                     }
                     // Slot pos already used the committed previous target state. Repair
                     // later draft KV slots with verified target states (teacher forcing).
                     if let Some(d) = draft.as_mut() {
                         for j in 1..committed {
-                            self.e.stream.synchronize()?;
-                            d.step.copy_from(&self.step(proposals[j - 1], pos + j))?;
-                            self.mtp(d, b.rows[j - 1].s.streams.device_ptr(), false)?;
+                            segment(
+                                &self.e.stream,
+                                self.enabled.then_some(&mut repair_graphs[j - 1]),
+                                || {
+                                    self.mtp_at_step(
+                                        d,
+                                        b.scratch.row(j - 1).streams,
+                                        false,
+                                        b.scratch.row(j).step,
+                                    )
+                                },
+                            )?;
+                            run.graph_launches += usize::from(self.enabled);
                         }
                     }
-                    b.rows[committed - 1]
-                        .s
-                        .streams
-                        .copy_on(&self.s.streams, &self.e.stream)?;
+                    if draft.is_some() {
+                        self.copy_words(
+                            b.scratch.row(committed - 1).streams,
+                            self.s.streams.device_ptr(),
+                            8192,
+                        )?;
+                    }
                 }
                 self.e.stream.synchronize()?;
                 run.verify += verify_start.elapsed();
@@ -1070,6 +1312,12 @@ impl Qwen4Model {
             run.verify = first.elapsed();
         }
         run.decode = first.elapsed();
+        if batch.is_some() {
+            self.verify_workspace = batch;
+        }
+        if let Some(s) = draft {
+            self.draft_workspace = Some((draft_graphs, s));
+        }
         Ok(run)
     }
 }

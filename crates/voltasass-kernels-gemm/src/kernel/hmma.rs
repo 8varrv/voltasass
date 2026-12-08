@@ -1,15 +1,5 @@
 use super::*;
 
-fn imm(mut i: Instruction, value: u32) -> Instruction {
-    i.lo = (i.lo & 0xffff_f0ff) | 0x800 | u64::from(value) << 32;
-    i
-}
-fn mad(d: u8, a: u8, factor: u32, c: u8) -> Instruction {
-    imm(imad(d, a, 0, c), factor)
-}
-fn mask(d: u8, a: u8, bits: u32) -> Instruction {
-    imm(lop3(d, a, 0, RZ, 0xc0), bits)
-}
 fn packed(op: u64, d: u8, a: u8, b: u8) -> Instruction {
     Instruction {
         lo: op | u64::from(d) << 16 | u64::from(a) << 24 | u64::from(b) << 32,
