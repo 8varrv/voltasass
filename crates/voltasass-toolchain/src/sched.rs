@@ -513,6 +513,7 @@ fn merge_wait_nops_pass(code: &[Instruction]) -> (Vec<Instruction>, usize) {
         // None means scoreboard state is unknown (e.g. set in a prior block).
         let mut sb_regs: [Option<Vec<u8>>; 6] = Default::default();
 
+        let mut previous_kept = None;
         for i in bb_start..bb_end {
             let ctrl = work[i].decode_control();
             let info = &infos[i];
@@ -541,12 +542,14 @@ fn merge_wait_nops_pass(code: &[Instruction]) -> (Vec<Instruction>, usize) {
             let is_removable_wait_nop = info.is_nop
                 && info.pred_reg == 7
                 && !is_branch_target[i]
+                && previous_kept.is_some()
                 && ctrl.write_sb == 7
                 && ctrl.read_sb == 7
                 && ctrl.wait_mask != 0
                 && ctrl.reuse_or_mark == ReuseOrMark::Reuse(0);
 
             if !is_removable_wait_nop || i + 1 >= bb_end {
+                previous_kept = Some(i);
                 // If we keep a wait, clear tracked regs for waited scoreboards.
                 if ctrl.wait_mask != 0 {
                     for sb in 0..6 {
@@ -599,9 +602,12 @@ fn merge_wait_nops_pass(code: &[Instruction]) -> (Vec<Instruction>, usize) {
             }
 
             if let Some(j) = target_j {
-                let mut jc = work[j].decode_control();
-                jc.wait_mask |= wait_mask;
-                work[j] = work[j].control(jc).unwrap();
+                // Preserve spacing for unrelated producers. After 15 cycles all
+                // fixed-latency results from this or earlier instructions are ready.
+                let prev = previous_kept.unwrap();
+                let delay = (work[prev].decode_control().stall + ctrl.stall).min(15);
+                work[prev] = work[prev].with_stall(delay);
+                work[j] = work[j].with_wait(work[j].decode_control().wait_mask | wait_mask);
                 deleted[i] = true;
             }
         }
@@ -648,10 +654,14 @@ fn optimize_stalls_pass(
     let min_indep = cfg.min_independent_stall.clamp(1, 15);
 
     for &(bb_start, bb_end) in blocks {
+        // An opaque consumer may read any earlier result in this block.
+        if infos[bb_end - 1].is_unknown {
+            continue;
+        }
         let mut gpr_ready = [0usize; 256];
         let mut gpr_mem_ready = [0usize; 256];
         let mut pred_ready = [0usize; 7];
-        let mut pred_ctrl_ready = [0usize; 7];
+        let mut pred_long_ready = [0usize; 7];
         let mut store_read_until = [0usize; 256];
 
         let mut issue_cycles = vec![0usize; bb_end - bb_start];
@@ -696,12 +706,12 @@ fn optimize_stalls_pass(
                         }
                     }
 
-                    // RAW on predicates (SM70 control-flow @Pn BRA/EXIT needs 12 cycles; ALU/SEL needs 6)
-                    let is_ctrl_flow = info.is_bra || info.is_exit;
+                    // RAW on predicates (SM70 memory and control flow need 12 cycles; ALU/SEL needs 6)
+                    let long_pred_latency = info.is_bra || info.is_exit || info.is_mem;
                     for p in 0..7u8 {
                         if (info.uses_pred & (1 << p)) != 0 {
-                            let pready = if is_ctrl_flow {
-                                pred_ctrl_ready[p as usize]
+                            let pready = if long_pred_latency {
+                                pred_long_ready[p as usize]
                             } else {
                                 pred_ready[p as usize]
                             };
@@ -758,7 +768,7 @@ fn optimize_stalls_pass(
                 for p in 0..7u8 {
                     if (info.defs_pred & (1 << p)) != 0 {
                         pred_ready[p as usize] = cur_cycle + lat;
-                        pred_ctrl_ready[p as usize] = cur_cycle + 12;
+                        pred_long_ready[p as usize] = cur_cycle + 12;
                     }
                 }
             }
@@ -783,7 +793,7 @@ fn optimize_stalls_pass(
         } else {
             let max_pending = gpr_mem_ready
                 .iter()
-                .chain(pred_ready.iter())
+                .chain(pred_long_ready.iter())
                 .chain(store_read_until.iter())
                 .copied()
                 .max()
@@ -875,4 +885,50 @@ fn assign_reuse_pass(
     }
 
     total_bits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::isa::*;
+
+    #[test]
+    fn scoreboard_setters_reject_reserved_index() {
+        assert!(std::panic::catch_unwind(|| nop().with_write_sb(6)).is_err());
+        assert!(std::panic::catch_unwind(|| nop().with_read_sb(6)).is_err());
+    }
+
+    #[test]
+    fn opaque_consumer_preserves_incoming_delays() {
+        let mut wide = imad_wide(4, 2, 6, RZ);
+        wide.lo = (wide.lo & !0xfff) | 0x825;
+        let input = [mov32i(2, 1).with_stall(12), nop().with_stall(7), wide];
+        assert_eq!(optimize_control_codes(&input), input);
+    }
+
+    #[test]
+    fn wait_fusion_preserves_spacing_and_raw_recipient_bits() {
+        let mut consumer = fadd(12, 8, 8);
+        consumer.hi |= 1 << 45;
+        let input = [
+            ldg(8, 2, Width::B32, Scope::Gpu).with_write_sb(0),
+            mov32i(10, 1).with_stall(1),
+            nop().with_wait(1).with_stall(12),
+            fadd(11, 10, 10),
+            consumer,
+        ];
+        let (out, _) = optimize_control_codes_with_config(&input, OptConfig {
+            optimize_stalls: false, enable_reuse_cache: false, ..OptConfig::default()
+        });
+        assert_eq!(out[1].decode_control().stall, 13);
+        assert_eq!(out[3], consumer.with_wait(1));
+    }
+
+    #[test]
+    fn predicate_to_memory_needs_twelve_cycles() {
+        for mem in [ldg(8, 2, Width::B32, Scope::Gpu), stg(2, 8, Width::B32, Scope::Gpu)] {
+            let input = [isetp_u32(0, Compare::Eq, 4, 6).with_stall(15), mem.pred(0, false)];
+            assert_eq!(optimize_control_codes(&input)[0].decode_control().stall, 12);
+        }
+    }
 }

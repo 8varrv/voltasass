@@ -35,9 +35,13 @@ fn token(s: &str) -> bool {
 }
 #[cfg(test)]
 pub fn read(r: &mut impl BufRead) -> io::Result<Request> {
-    read_with_buffer(r, &mut Vec::new())
+    read_with_buffer(r, &mut Vec::new(), &mut io::sink())
 }
-pub fn read_with_buffer(r: &mut impl BufRead, scratch: &mut Vec<u8>) -> io::Result<Request> {
+pub fn read_with_buffer(
+    r: &mut impl BufRead,
+    scratch: &mut Vec<u8>,
+    w: &mut impl Write,
+) -> io::Result<Request> {
     let mut budget = HEADER_LIMIT;
     let first = line(r, &mut budget, scratch)?;
     let mut parts = first.split(' ');
@@ -56,6 +60,7 @@ pub fn read_with_buffer(r: &mut impl BufRead, scratch: &mut Vec<u8>) -> io::Resu
     let http11 = version == Some("HTTP/1.1");
     let method = method.to_owned();
     let path = target.split('?').next().unwrap().to_owned();
+    let mut expect_continue = false;
     let mut close = false;
     let mut length = None;
     let mut chunked = false;
@@ -69,6 +74,9 @@ pub fn read_with_buffer(r: &mut impl BufRead, scratch: &mut Vec<u8>) -> io::Resu
             .filter(|(k, _)| token(k))
             .ok_or_else(|| bad("invalid header"))?;
         let v = v.trim_matches([' ', '\t']);
+        if k.eq_ignore_ascii_case("Expect") {
+            expect_continue |= v.eq_ignore_ascii_case("100-continue");
+        }
         if k.eq_ignore_ascii_case("Connection") {
             close |= v.split(',').any(|v| v.trim().eq_ignore_ascii_case("close"));
         }
@@ -90,11 +98,15 @@ pub fn read_with_buffer(r: &mut impl BufRead, scratch: &mut Vec<u8>) -> io::Resu
             chunked = true;
         }
     }
+    if chunked && length.is_some() {
+        return Err(bad("ambiguous body framing"));
+    }
+    if http11 && expect_continue && (chunked || length.unwrap_or(0) > 0) {
+        w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+        w.flush()?;
+    }
     let mut body = Vec::new();
     if chunked {
-        if length.is_some() {
-            return Err(bad("ambiguous body framing"));
-        }
         loop {
             let size = line(r, &mut budget, scratch)?;
             let n = size.split(';').next().unwrap();
@@ -240,6 +252,26 @@ mod tests {
             &"X".repeat(HEADER_LIMIT),
         ] {
             assert!(read(&mut format!("POST / HTTP/1.1\r\n{h}\r\n\r\nx").as_bytes()).is_err());
+        }
+    }
+    #[test]
+    fn expect_continue_precedes_body_reads() {
+        for (framing, valid) in [
+            ("Content-Length: 2", true),
+            ("Transfer-Encoding: chunked", true),
+            ("Content-Length: 2\r\nTransfer-Encoding: chunked", false),
+        ] {
+            let head = format!("POST / HTTP/1.1\r\nExpect: 100-ConTinue\r\n{framing}\r\n\r\n");
+            let mut output = Vec::new();
+            assert!(read_with_buffer(&mut head.as_bytes(), &mut Vec::new(), &mut output).is_err());
+            assert_eq!(
+                output,
+                if valid {
+                    &b"HTTP/1.1 100 Continue\r\n\r\n"[..]
+                } else {
+                    &[]
+                }
+            );
         }
     }
     #[test]

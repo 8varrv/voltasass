@@ -87,6 +87,13 @@ pub fn build_w4a16_qpn_k32_gemv_cubin() -> (KernelManifest, Vec<u8>) {
     build_w4a16_qpn_k32_subtile_cubin(8, 1, K32Output::Store)
 }
 
+/// Qwen4 HC down projection, N=256 or 260, K=8192. Launch four 128-thread
+/// CTAs per N32 panel. Stores SiLU(dot/4) for the 256 bottleneck rows and
+/// dot/4 for the optional four stream injection logits.
+pub fn build_qwen4_k32_hc_down_cubin() -> (KernelManifest, Vec<u8>) {
+    kernel::build_k32(4, 4, Epilogue::HcDown, true, false)
+}
+
 /// Paired G128-only K32 SwiGLU with N16 tiles and 4 warps per CTA.
 pub fn build_w4a16_qpn_k32_paired_swiglu_cubin() -> (KernelManifest, Vec<u8>) {
     build_w4a16_qpn_k32_subtile_cubin(4, 2, K32Output::Paired)

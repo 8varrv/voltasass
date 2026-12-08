@@ -78,7 +78,20 @@ fn kernel_with_shared(
     shared_bytes: u32,
     emit: impl FnOnce(&mut Code),
 ) -> Kernel {
+    kernel_with_resources(name, params, blocks, threads, shared_bytes, 40, emit)
+}
+
+fn kernel_with_resources(
+    name: &str,
+    params: &[&str],
+    blocks: u32,
+    threads: u32,
+    shared_bytes: u32,
+    registers: u32,
+    emit: impl FnOnce(&mut Code),
+) -> Kernel {
     let mut m = manifest(name, params.iter().map(|s| KernelParam::ptr(*s)).collect());
+    m.reg_count = registers;
     m.static_shared_bytes = shared_bytes;
     m.named_barriers = u32::from(shared_bytes != 0);
     m.max_threads_per_block = threads;
@@ -305,12 +318,24 @@ pub fn hc_read_collapse() -> Kernel {
             for p in [10, 12, 14] {
                 advance(c, p, 3, 4);
             }
+            for stream in 0..4u8 {
+                let off = i32::from(stream) * 8192;
+                c.0.push(
+                    ldg_off(24 + stream, 10, Width::B32, Scope::Sys, off)
+                        .with_write_sb(0)
+                        .with_stall(1),
+                );
+                c.0.push(
+                    ldg_off(28 + stream, 12, Width::B32, Scope::Sys, off)
+                        .with_write_sb(1)
+                        .with_stall(1),
+                );
+            }
+            c.0.push(nop().with_wait(3).with_stall(1));
             c.op(mov(7, RZ));
-            for s in 0..4 {
-                read(c, 4, 10, s * 8192);
-                read(c, 5, 12, s * 8192);
-                sigmoid(c, 5);
-                c.op(ffma(7, 4, 5, 7));
+            for stream in 0..4 {
+                sigmoid(c, 28 + stream);
+                c.op(ffma(7, 24 + stream, 28 + stream, 7));
             }
             imm(c, 8, 0.25);
             c.op(fmul(7, 7, 8));
@@ -458,35 +483,297 @@ pub fn gdn_gates() -> Kernel {
         1,
         32,
         |c| {
-            for p in [10, 12, 14, 16] {
-                advance(c, p, 0, 4);
-            }
-            read(c, 4, 10, 0);
-            sigmoid(c, 4);
-            write(c, 16, 4, 128);
-            read(c, 4, 10, 128);
-            read(c, 5, 14, 0);
-            c.op(fadd(4, 4, 5));
-            c.op(mov32i(2, 0x7fffffff));
-            c.op(lop3(5, 4, 2, RZ, 0xc0));
-            imm(c, 8, -std::f32::consts::LOG2_E);
-            c.op(fmul(5, 5, 8));
-            c.result(mufu(5, 5, Mufu::Ex2));
-            imm(c, 8, 1.);
-            c.op(fadd(5, 5, 8));
-            c.result(mufu(5, 5, Mufu::Lg2));
-            imm(c, 8, std::f32::consts::LN_2);
-            c.op(fmnmx(4, 4, RZ, true));
-            c.op(ffma(4, 5, 8, 4));
-            read(c, 5, 12, 0);
-            c.op(fmul(4, 4, 5));
-            imm(c, 8, std::f32::consts::LOG2_E);
-            c.op(fmul(4, 4, 8));
-            c.result(mufu(4, 4, Mufu::Ex2));
-            write(c, 16, 4, 0);
+            emit_gdn_gates(c);
         },
     )
 }
+fn emit_gdn_gates(c: &mut Code) {
+    for p in [10, 12, 14, 16] {
+        advance(c, p, 0, 4);
+    }
+    read(c, 4, 10, 0);
+    sigmoid(c, 4);
+    write(c, 16, 4, 128);
+    read(c, 4, 10, 128);
+    read(c, 5, 14, 0);
+    c.op(fadd(4, 4, 5));
+    c.op(mov32i(2, 0x7fffffff));
+    c.op(lop3(5, 4, 2, RZ, 0xc0));
+    imm(c, 8, -std::f32::consts::LOG2_E);
+    c.op(fmul(5, 5, 8));
+    c.result(mufu(5, 5, Mufu::Ex2));
+    imm(c, 8, 1.);
+    c.op(fadd(5, 5, 8));
+    c.result(mufu(5, 5, Mufu::Lg2));
+    imm(c, 8, std::f32::consts::LN_2);
+    c.op(fmnmx(4, 4, RZ, true));
+    c.op(ffma(4, 5, 8, 4));
+    read(c, 5, 12, 0);
+    c.op(fmul(4, 4, 5));
+    imm(c, 8, std::f32::consts::LOG2_E);
+    c.op(fmul(4, 4, 8));
+    c.result(mufu(4, 4, Mufu::Ex2));
+    write(c, 16, 4, 0);
+}
+
+// All lanes in a CTA take the same path. Branch over the emitted section
+// when P0 is true. Offsets are relative to the following instruction.
+fn skip_if_p0(c: &mut Code, section: impl FnOnce(&mut Code)) {
+    let branch = c.0.len();
+    c.op(nop());
+    section(c);
+    let bytes = (c.0.len() - branch - 1) * 16;
+    c.0[branch] = bra(bytes as i64)
+        .pred(0, false)
+        .control(c.0[branch].decode_control())
+        .unwrap();
+}
+
+pub(crate) fn gdn_conv4_l2_gates() -> Kernel {
+    kernel_with_shared(
+        "qwen4_gdn_conv4_l2_gates",
+        &[
+            "qkvz",
+            "weights",
+            "history",
+            "beta_alpha",
+            "a",
+            "bias",
+            "gates",
+        ],
+        65,
+        128,
+        512,
+        |c| {
+            c.op(mov32i(2, 64));
+            c.op(isetp_u32(0, Compare::Lt, 1, 2));
+            skip_if_p0(c, |c| {
+                c.op(mov32i(2, 32));
+                c.op(isetp_u32(0, Compare::Ge, 0, 2));
+                c.op(exit().pred(0, false));
+                for r in 10..18 {
+                    c.op(mov(r, r + 6));
+                }
+                emit_gdn_gates(c);
+                c.op(exit());
+            });
+            index(c, 3, 1, 128, 0);
+            advance(c, 10, 3, 4);
+            advance(c, 12, 3, 16);
+            advance(c, 14, 3, 4);
+            // Each lane owns one channel. Fetch the four taps and raw inputs
+            // before advancing the channel's independent history.
+            c.result(ldg(28, 12, Width::B128, Scope::Sys));
+            for tap in 0..3 {
+                read(c, 32 + tap, 14, i32::from(tap) * 32768);
+            }
+            read(c, 35, 10, 0);
+            c.op(mov(6, RZ));
+            for tap in 0..4 {
+                c.op(ffma(6, 32 + tap, 28 + tap, 6));
+            }
+            for tap in 0..3 {
+                write(c, 14, 33 + tap, i32::from(tap) * 32768);
+            }
+            c.op(mov(5, 6));
+            sigmoid(c, 5);
+            c.op(fmul(6, 6, 5));
+            c.op(mov32i(2, 32));
+            c.op(isetp_u32(0, Compare::Ge, 1, 2));
+            skip_if_p0(c, |c| {
+                // Reproduce the original lane's four strided FMAs before
+                // its butterfly. All four warps compute the same lane sums.
+                index(c, 3, 0, 4, RZ);
+                c.store(sts(3, 6, Width::B32, 0));
+                c.op(bar_sync());
+                c.result(s2r(3, Special::LaneId));
+                index(c, 3, 3, 4, RZ);
+                c.op(mov(7, RZ));
+                for tap in 0..4 {
+                    c.result(lds(4, 3, Width::B32, tap * 128));
+                    c.op(ffma(7, 4, 4, 7));
+                }
+                sum(c, 7);
+                imm(c, 8, 1.);
+                imm(c, 9, 1e-6);
+                c.op(ffma(7, 7, 8, 9));
+                c.result(mufu(7, 7, Mufu::Rsq));
+                c.op(fmul(6, 6, 7));
+            });
+            write(c, 10, 6, 0);
+        },
+    )
+}
+
+pub(crate) fn qsa_prep(capacity: u32) -> Kernel {
+    kernel(
+        "qwen4_qsa_prep",
+        &["q", "k", "v", "qn", "kn", "qout", "kc", "vc", "step"],
+        18,
+        32,
+        |c| {
+            // Map the head's input, gamma and destination to R10, R16 and R20.
+            c.op(mov32i(2, 16));
+            c.op(isetp_u32(0, Compare::Ge, 1, 2));
+            skip_if_p0(c, |c| {
+                index(c, 3, 1, 512, 0);
+                advance(c, 10, 3, 4);
+                index(c, 3, 1, 256, 0);
+                advance(c, 20, 3, 4);
+            });
+            c.op(mov32i(2, 16));
+            c.op(isetp_u32(0, Compare::Lt, 1, 2));
+            skip_if_p0(c, |c| {
+                c.op(iadd_imm(1, 1, -16));
+                for (dst, src) in [(10, 12), (16, 18), (20, 22)] {
+                    c.op(mov(dst, src));
+                    c.op(mov(dst + 1, src + 1));
+                }
+                index(c, 3, 1, 256, 0);
+                advance(c, 10, 3, 4);
+                advance(c, 14, 3, 4);
+                read(c, 4, 26, 4);
+                index(c, 3, 1, capacity, 4);
+                advance(c, 20, 3, 1024);
+                advance(c, 24, 3, 1024);
+                advance(c, 20, 0, 4);
+                advance(c, 24, 0, 4);
+                for i in 0..8 {
+                    read(c, 4, 14, i * 128);
+                    write(c, 24, 4, i * 128);
+                }
+            });
+            advance(c, 16, 0, 4);
+            advance(c, 26, 0, 4);
+            c.op(mov(7, RZ));
+            for i in 0..8 {
+                read(c, 28 + i, 10, i32::from(i) * 128);
+                c.op(ffma(7, 28 + i, 28 + i, 7));
+            }
+            sum(c, 7);
+            imm(c, 8, 1. / 256.);
+            imm(c, 9, 1e-6);
+            c.op(ffma(7, 7, 8, 9));
+            c.result(mufu(7, 7, Mufu::Rsq));
+            for i in 0..8 {
+                c.op(fmul(28 + i, 28 + i, 7));
+                read(c, 5, 16, i32::from(i) * 128);
+                c.op(fmul(28 + i, 28 + i, 5));
+            }
+            read(c, 6, 26, 24);
+            read(c, 7, 26, 152);
+            c.op(fmul(8, 29, 7));
+            c.op(fsub(8, RZ, 8));
+            c.op(ffma(8, 28, 6, 8));
+            c.op(fmul(28, 28, 7));
+            c.op(ffma(29, 29, 6, 28));
+            write(c, 20, 8, 0);
+            for i in 1..8 {
+                write(c, 20, 28 + i, i32::from(i) * 128);
+            }
+        },
+    )
+}
+
+/// One CTA owns each stream's entire RMS reduction. The two float4 stripes
+/// use the same lane assignment and reduction tree as hc_stream_norm_4x2048.
+pub(crate) fn hc_inject_norm(moe: bool) -> Kernel {
+    let mut args = vec!["state", "j", "src", "gamma", "norm"];
+    if moe {
+        args.extend(["weights", "shared", "gate"]);
+    }
+    let name = if moe {
+        "qwen4_moe_reduce_hc_inject_norm"
+    } else {
+        "qwen4_hc_inject_norm"
+    };
+    kernel_with_resources(name, &args, 4, 256, 32, if moe { 72 } else { 40 }, |c| {
+        index(c, 3, 1, 512, 0);
+        for p in [10, 16, 18] {
+            advance(c, p, 3, 16);
+        }
+        advance(c, 12, 1, 4);
+        advance(c, 14, 0, 16);
+        read(c, 6, 12, 0);
+        sigmoid(c, 6);
+        if moe {
+            advance(c, 22, 0, 16);
+            read(c, 5, 24, 0);
+        }
+        for (base, off) in [(28u8, 0), (32, 4096)] {
+            // R24..27 hold the contribution, R28..35 retain updated H.
+            if moe {
+                for r in 24..28 {
+                    c.op(mov(r, RZ));
+                }
+                for group in [0, 4] {
+                    c.0.push(
+                        ldg_off(40, 20, Width::B128, Scope::Sys, group * 4)
+                            .with_write_sb(4)
+                            .with_stall(1),
+                    );
+                    for slot in 0..4u8 {
+                        c.0.push(
+                            ldg_off(
+                                44 + slot * 4,
+                                14,
+                                Width::B128,
+                                Scope::Sys,
+                                (group + i32::from(slot)) * 8192 + off,
+                            )
+                            .with_write_sb(slot)
+                            .with_stall(1),
+                        );
+                    }
+                    for slot in 0..4u8 {
+                        for j in 0..4 {
+                            let wait = if j == 0 {
+                                (1 << slot) | if slot == 0 { 16 } else { 0 }
+                            } else {
+                                0
+                            };
+                            c.0.push(
+                                ffma(24 + j, 44 + slot * 4 + j, 40 + slot, 24 + j)
+                                    .with_wait(wait)
+                                    .with_stall(if j == 3 { 4 } else { 1 }),
+                            );
+                        }
+                    }
+                }
+                c.result(ldg_off(36, 22, Width::B128, Scope::Sys, off));
+                for j in 0..4 {
+                    c.op(ffma(24 + j, 36 + j, 5, 24 + j));
+                }
+            } else {
+                c.result(ldg_off(24, 14, Width::B128, Scope::Sys, off));
+            }
+            c.result(ldg_off(base, 10, Width::B128, Scope::Sys, off));
+            for j in 0..4 {
+                c.op(fadd(24 + j, 24 + j, 24 + j));
+                c.op(ffma(base + j, 6, 24 + j, base + j));
+            }
+            c.store(stg_off(10, base, Width::B128, Scope::Sys, off));
+        }
+        c.op(mov(7, RZ));
+        for r in 28..36 {
+            c.op(ffma(7, r, r, 7));
+        }
+        block_sum(c, 8);
+        imm(c, 8, 1. / 2048.);
+        imm(c, 9, 1e-6);
+        c.op(ffma(7, 7, 8, 9));
+        c.result(mufu(7, 7, Mufu::Rsq));
+        for (base, off) in [(28, 0), (32, 4096)] {
+            c.result(ldg_off(24, 16, Width::B128, Scope::Sys, off));
+            for j in 0..4 {
+                c.op(fmul(base + j, base + j, 7));
+                c.op(fmul(base + j, base + j, 24 + j));
+            }
+            c.store(stg_off(18, base, Width::B128, Scope::Sys, off));
+        }
+    })
+}
+
 /// Each warp owns a value coordinate. State is physically [head,value,key]
 /// so its 128 key coefficients can be reduced without cross-CTA writes.
 pub fn gdn_recurrence() -> Kernel {
@@ -552,8 +839,12 @@ pub fn qsa_k_norm() -> Kernel {
 }
 /// Per-position cos/sin vectors for the first 32 split-half pairs.
 pub fn qsa_angles(position: [u32; 3]) -> ([f32; 32], [f32; 32]) {
+    qsa_angles_with_base(position, 1e7)
+}
+
+pub(crate) fn qsa_angles_with_base(position: [u32; 3], base: f64) -> ([f32; 32], [f32; 32]) {
     let angles: [f64; 32] =
-        std::array::from_fn(|j| f64::from(position[j % 3]) * 1e7f64.powf(-(j as f64) / 32.));
+        std::array::from_fn(|j| f64::from(position[j % 3]) * base.powf(-(j as f64) / 32.));
     (
         angles.map(|x| x.cos() as f32),
         angles.map(|x| x.sin() as f32),
@@ -1201,6 +1492,8 @@ mod tests {
             hc_silu_div4(true),
             hc_read_collapse(),
             hc_inject_4x2048(),
+            hc_inject_norm(false),
+            hc_inject_norm(true),
             ple_gate(),
             ple_conv_inject(),
             gdn_conv4(),

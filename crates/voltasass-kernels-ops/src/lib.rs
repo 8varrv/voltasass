@@ -850,20 +850,20 @@ fn emit_rope_body(k: &mut Kernel) {
     k.prod(load128(44, 26, 0), 3, 1); // sin[0..3]
 
     // Overlap output address calculation with loads!
-    k.ins(imad_wide(28, 4, 6, 10), 1); // out_lo_ptr
-    k.ins(imad_wide(30, 17, 6, 10), 1); // out_hi_ptr
+    k.ins_wait(imad_wide(28, 4, 6, 10), 1, 1 << 4); // out_lo_ptr
+    k.ins_wait(imad_wide(30, 17, 6, 10), 1, 1 << 5); // out_hi_ptr
 
-    // 4-pair parallel rotation (wait SB4|SB5 before overwriting R48..R55 from prior iter).
+    // Prior store operands are released by the address waits above.
     for i in 0..4u8 {
         let w = if i == 0 {
-            (1 << 1) | (1 << 3) | (1 << 4)
+            (1 << 1) | (1 << 3)
         } else {
             0
         };
         k.ins_wait(fmul(48 + i, 36 + i, 44 + i), 1, w); // x1 * sin
     }
     for i in 0..4u8 {
-        let w = if i == 0 { (1 << 0) | (1 << 5) } else { 0 };
+        let w = if i == 0 { 1 << 0 } else { 0 };
         k.ins_wait(fmul(52 + i, 32 + i, 44 + i), 1, w); // x0 * sin
     }
     for i in 0..4u8 {
@@ -903,11 +903,11 @@ fn emit_rope_body(k: &mut Kernel) {
     k.prod(load32(34, 24), 2, 1); // cos
     k.prod(load32(35, 26), 3, 1); // sin
 
-    k.ins(imad_wide(28, 4, 6, 10), 1); // out0_ptr
-    k.ins(imad_wide(30, 17, 6, 10), 1); // out1_ptr
+    k.ins_wait(imad_wide(28, 4, 6, 10), 1, 1 << 4); // out0_ptr
+    k.ins_wait(imad_wide(30, 17, 6, 10), 1, 1 << 5); // out1_ptr
 
-    k.ins_wait(fmul(36, 33, 35), 1, (1 << 1) | (1 << 3) | (1 << 4));
-    k.ins_wait(fmul(37, 32, 35), 5, (1 << 0) | (1 << 5));
+    k.ins_wait(fmul(36, 33, 35), 1, (1 << 1) | (1 << 3));
+    k.ins_wait(fmul(37, 32, 35), 5, 1 << 0);
     k.ins_wait(ffma_neg_c(36, 32, 34, 36), 1, 1 << 2);
     k.ins(ffma(37, 33, 34, 37), 6);
 
@@ -1072,7 +1072,10 @@ pub fn build_embed_lookup_devid_f32_cubin() -> Image {
     k.prod(load32(18, 14), 2, 1);
     k.ins(mov(5, RZ), 1); // R5 = 0 for imad_wide
     k.ins(mov32i(6, 4), 1); // R6 = 4
-    k.ins(imad(16, 16, 3, RZ), 1); // R16 = stride = nctaid.x * ntid.x
+    k.ins(imad_wide(16, 16, 3, RZ), 5);
+    // At most u32::MAX elements exist. A larger stride needs only one copy.
+    k.ins(isetp_u32(0, Compare::Ne, 17, RZ), 12);
+    k.ins(mov32i(16, u32::MAX).pred(0, false), 1);
     k.param(10, 2, 1); // R10:R11 = out_ptr
     k.ins_wait(imad_wide(4, 2, 3, 4), 5, (1 << 0) | (1 << 1)); // R4:R5 = gid
     k.ins(isetp_u32(0, Compare::Ne, 5, RZ), 13);
@@ -1101,23 +1104,24 @@ pub fn build_embed_lookup_devid_f32_cubin() -> Image {
 
     let vec_loop = k.mark();
     k.ins(imad_wide(22, 20, 21, 8), 1); // src_vec_ptr
-    k.ins(imad_wide(28, 20, 21, 10), 5); // out_vec_ptr (src_vec_ptr ready in 1+5=6 cycles)
-    k.prod_wait(load128(24, 22, 0), 0, 1 << 1, 1); // wait prior STG (SB1), write SB0
+    k.ins_wait(imad_wide(28, 20, 21, 10), 5, 1 << 1); // out_vec_ptr (src_vec_ptr ready in 1+5=6 cycles)
+    k.prod(load128(24, 22, 0), 0, 1);
     k.store(save128(28, 24, 0), 1, 1 << 0, 1); // wait LDG (SB0), read_sb = SB1
     k.ins(iadd3(20, 20, 16, RZ), 5); // vec_idx += stride
+    k.ins(isetp_u32(0, Compare::Lt, 20, 16), 13);
+    let br_vec_wrap = k.branch_fwd(0, false);
     k.ins(isetp_u32(0, Compare::Lt, 20, 19), 13);
     k.loop_if(0, vec_loop);
 
     // Tail handling when hidden_size % 4 != 0 (0..3 remaining f32 elements).
     k.patch_branch(br_tail);
+    k.patch_branch(br_vec_wrap);
     k.ins(mov32i(21, 3), 5);
     k.ins(lop3(21, 7, 21, RZ, 0xc0), 5); // hidden_size & 3
-    k.ins(isetp_u32(0, Compare::Eq, 21, RZ), 13);
+    k.ins(isetp_u32(0, Compare::Ge, 4, 21), 13);
     k.ins(exit().pred(0, false), 5);
-    k.ins(imad(20, 19, 6, 4), 5); // R20 = (num_vecs * 4) + gid
-    k.ins(isetp_u32(0, Compare::Lt, 20, 7), 13);
-    let br_scalar_tail = k.branch_fwd(0, false);
-    k.ins(exit(), 5);
+    k.ins(imad(20, 19, 6, 4), 5); // gid < tail, so the addition fits
+    let br_scalar_tail = k.branch_fwd(7, false);
 
     // =========================================================================
     // FALLBACK PATH: unaligned pointers or tail elements (32-bit scalar copy).
@@ -1130,10 +1134,12 @@ pub fn build_embed_lookup_devid_f32_cubin() -> Image {
     k.patch_branch(br_scalar_tail);
     let scalar_loop = k.mark();
     k.ins(imad_wide(22, 20, 6, 8), 1); // src_elem_ptr
-    k.ins(imad_wide(28, 20, 6, 10), 5); // out_elem_ptr (src_elem_ptr ready in 1+5=6 cycles)
-    k.prod_wait(load32(24, 22), 0, 1 << 1, 1); // wait prior STG (SB1), write SB0
+    k.ins_wait(imad_wide(28, 20, 6, 10), 5, 1 << 1); // out_elem_ptr (src_elem_ptr ready in 1+5=6 cycles)
+    k.prod(load32(24, 22), 0, 1);
     k.store(save32(28, 24), 1, 1 << 0, 1); // wait LDG (SB0), read_sb = SB1
     k.ins(iadd3(20, 20, 16, RZ), 5); // elem_idx += stride
+    k.ins(isetp_u32(0, Compare::Lt, 20, 16), 13);
+    k.ins(exit().pred(0, false), 5);
     k.ins(isetp_u32(0, Compare::Lt, 20, 7), 13);
     k.loop_if(0, scalar_loop);
     k.finish()
@@ -1158,6 +1164,28 @@ pub fn build_pos_step_u32_cubin() -> Image {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_loops_wait_before_store_address_reuse_and_guard_stride() {
+        let (_, rope) = build_rope_f32_cubin();
+        for (address, wait) in [(imad_wide(28, 4, 6, 10), 4), (imad_wide(30, 17, 6, 10), 5)] {
+            let ins = address.with_wait(1 << wait).with_stall(1).bytes();
+            assert_eq!(rope.windows(16).filter(|w| *w == ins).count(), 2);
+        }
+        let (_, embed) = build_embed_lookup_devid_f32_cubin();
+        for size in [21, 6] {
+            let ins = imad_wide(28, 20, size, 10).with_wait(2).with_stall(5).bytes();
+            assert!(embed.windows(16).any(|w| w == ins));
+        }
+        let stride_guard: Vec<_> = [
+            imad_wide(16, 16, 3, RZ).with_stall(5),
+            isetp_u32(0, Compare::Ne, 17, RZ).with_stall(12),
+            mov32i(16, u32::MAX).pred(0, false).with_stall(1),
+        ].into_iter().flat_map(Instruction::bytes).collect();
+        assert!(embed.windows(stride_guard.len()).any(|w| w == stride_guard));
+        let wrap = isetp_u32(0, Compare::Lt, 20, 16).with_stall(13).bytes();
+        assert_eq!(embed.windows(16).filter(|w| *w == wrap).count(), 2);
+    }
 
     #[test]
     fn manifests_and_elf_headers() {

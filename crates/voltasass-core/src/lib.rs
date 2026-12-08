@@ -88,9 +88,9 @@ pub enum ReuseOrMark {
 pub struct ControlCode {
     /// Stall count: 0..=15 (bits 105..=108).
     pub stall: u8,
-    /// Write dependency barrier / scoreboard: 0..=7, where 7 = none (bits 110..=112).
+    /// Write dependency barrier / scoreboard: 0..=5, or 7 = none (bits 110..=112).
     pub write_sb: u8,
-    /// Read dependency barrier / scoreboard: 0..=7, where 7 = none (bits 113..=115).
+    /// Read dependency barrier / scoreboard: 0..=5, or 7 = none (bits 113..=115).
     pub read_sb: u8,
     /// Wait barrier bitmask: 0..=63 (bits 116..=121).
     pub wait_mask: u8,
@@ -124,8 +124,8 @@ impl ControlCode {
         if self.stall > 15 {
             return Err("stall must be in 0..=15");
         }
-        if self.write_sb > 7 || self.read_sb > 7 {
-            return Err("scoreboard index must be in 0..=7");
+        if !matches!(self.write_sb, 0..=5 | 7) || !matches!(self.read_sb, 0..=5 | 7) {
+            return Err("scoreboard index must be in 0..=5 or 7");
         }
         if self.wait_mask > 63 {
             return Err("wait_mask must be in 0..=63");
@@ -202,14 +202,17 @@ pub struct KernelManifest {
 }
 
 /// Compute aligned parameter offsets and total parameter byte count (Spec §10.3).
+///
+/// # Panics
+/// Panics if an alignment is not a power of two or the layout exceeds `u32::MAX`.
 pub fn layout_kernel_params(params: &[KernelParam]) -> (Vec<(u32, u32)>, u32) {
     let mut offset = 0u32;
     let mut out = Vec::with_capacity(params.len());
     for p in params {
-        let align = p.align.max(1);
-        offset = (offset + align - 1) & !(align - 1);
+        assert!(p.align.is_power_of_two(), "parameter alignment must be a power of two");
+        offset = offset.checked_next_multiple_of(p.align).expect("parameter alignment overflow");
         out.push((offset, p.size));
-        offset += p.size;
+        offset = offset.checked_add(p.size).expect("parameter size overflow");
     }
     (out, offset)
 }
@@ -217,6 +220,29 @@ pub fn layout_kernel_params(params: &[KernelParam]) -> (Vec<(u32, u32)>, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waitable_scoreboards_and_none() {
+        for sb in 0..=8 {
+            let expected = matches!(sb, 0..=5 | 7);
+            let base = ControlCode::default();
+            assert_eq!(ControlCode { read_sb: sb, ..base }.encode_hi_bits().is_ok(), expected);
+            assert_eq!(ControlCode { write_sb: sb, ..base }.encode_hi_bits().is_ok(), expected);
+        }
+    }
+
+    #[test]
+    fn invalid_parameter_layouts_fail() {
+        let param = |size, align| KernelParam { name: String::new(), size, align };
+        for params in [
+            vec![param(1, 0)],
+            vec![param(1, 3)],
+            vec![param(u32::MAX, 1), param(0, 4)],
+            vec![param(u32::MAX, 1), param(1, 1)],
+        ] {
+            assert!(std::panic::catch_unwind(|| layout_kernel_params(&params)).is_err());
+        }
+    }
 
     #[test]
     fn test_param_alignment_u32_u64() {

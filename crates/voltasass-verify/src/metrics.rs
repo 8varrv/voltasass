@@ -66,7 +66,18 @@ pub fn error_report(reference: &[f64], actual: &[f64]) -> ErrorReport {
         f64::INFINITY
     } else {
         let ref2: f64 = reference.iter().map(|x| (x / max_ref).powi(2)).sum();
-        (scale / max_ref) * (err2 / ref2).sqrt()
+        let norm = (err2 / ref2).sqrt();
+        let ratio = scale / max_ref;
+        // The normalized norms differ by at most 2 * sqrt(len). Shift by 64
+        // exponent bits if division alone exhausts the available range.
+        const SHIFT: f64 = (1u128 << 64) as f64;
+        if ratio.is_infinite() {
+            ((scale / SHIFT) / max_ref * norm) * SHIFT
+        } else if ratio < f64::MIN_POSITIVE {
+            ((scale * SHIFT) / max_ref * norm) / SHIFT
+        } else {
+            ratio * norm
+        }
     };
     ErrorReport {
         max_abs,
@@ -87,6 +98,15 @@ mod tests {
         assert_eq!(error_report(&[0.], &[0.]).l2_rel, 0.);
         assert_eq!(error_report(&[0.], &[1.]).l2_rel, f64::INFINITY);
         assert_eq!(error_report(&[f64::MAX], &[-f64::MAX]).l2_rel, 2.);
+    }
+    #[test]
+    fn representable_relative_error_at_exponent_limit() {
+        let e = error_report(&[0.75; 4], &[f64::MAX, 0.75, 0.75, 0.75]);
+        assert_eq!(e.l2_rel, f64::MAX / 1.5);
+
+        let tiny = f64::from_bits(2);
+        let e = error_report(&[4., 0., 0., 0., 0.], &[4., tiny, tiny, tiny, tiny]);
+        assert_eq!(e.l2_rel, f64::from_bits(1));
     }
     #[test]
     fn nan_inf_never_silently_pass() {

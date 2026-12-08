@@ -11,6 +11,7 @@ use std::{
 };
 type R<T> = Result<T, Box<dyn Error>>;
 pub struct Tokenizer {
+    whole_pieces: Option<HashMap<Vec<u8>, usize>>,
     normalize_nfc: bool,
     include_marks: bool,
     number_group: usize,
@@ -26,6 +27,41 @@ struct PieceScratch {
     next: Vec<usize>,
     heap: BinaryHeap<Reverse<(usize, usize, usize, usize, usize, usize)>>,
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whole_piece_priority_and_merge_fallback() {
+        let mut tokenizer = Tokenizer {
+            whole_pieces: Some(HashMap::from([(b" abc".to_vec(), 257)])),
+            normalize_nfc: false,
+            include_marks: true,
+            number_group: 1,
+            byte_ids: std::array::from_fn(|i| i),
+            decoded: HashMap::new(),
+            merges: HashMap::from([((b'a' as usize, b'b' as usize), (0, 256))]),
+            added: std::array::from_fn(|_| Vec::new()),
+        };
+        assert_eq!(tokenizer.encode(" abc ab"), [257, 32, 256]);
+        tokenizer.whole_pieces = None;
+        assert_eq!(tokenizer.encode(" abc"), [32, 256, 99]);
+    }
+
+    #[test]
+    fn qwen4_checkpoint_whole_pieces() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/Qwen4-35B-A3B-IQ4_XS.gguf");
+        if !path.exists() {
+            return;
+        }
+        let gguf = voltasass_gguf::reader::Gguf::open(path).unwrap();
+        let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
+        assert_eq!(tokenizer.encode(" Kaffee"), [196502]);
+        assert_eq!(tokenizer.encode(" terdapat"), [172420]);
+    }
+}
+
 impl Tokenizer {
     pub fn from_gguf(g: &voltasass_gguf::reader::Gguf) -> R<Self> {
         use voltasass_gguf::reader::Value as Meta;
@@ -69,13 +105,17 @@ impl Tokenizer {
             ]
             .into(),
         );
-        let mut tokenizer = Self::from_value(Value::Obj(
-            [
-                ("model".into(), model),
-                ("added_tokens".into(), Value::Arr(added)),
-            ]
-            .into(),
-        ))?;
+        let whole_pieces = matches!(g.metadata.get("tokenizer.ggml.pre"), Some(Meta::String(pre)) if pre == "qwen4");
+        let mut tokenizer = Self::from_bpe(
+            Value::Obj(
+                [
+                    ("model".into(), model),
+                    ("added_tokens".into(), Value::Arr(added)),
+                ]
+                .into(),
+            ),
+            whole_pieces,
+        )?;
         tokenizer.include_marks = true;
         Ok(tokenizer)
     }
@@ -84,6 +124,10 @@ impl Tokenizer {
         Self::from_value(root)
     }
     pub(crate) fn from_value(root: Value) -> R<Self> {
+        Self::from_bpe(root, false)
+    }
+
+    fn from_bpe(root: Value, lookup_whole: bool) -> R<Self> {
         let model = root.get("model")?;
         if model.get("type")?.text()? != "BPE" {
             return Err("expected Qwen byte BPE".into());
@@ -109,7 +153,7 @@ impl Tokenizer {
                 .scalar()?
                 .parse()?;
         }
-        let mut decoded = HashMap::with_capacity(raw.len());
+        let mut decoded: HashMap<usize, Vec<u8>> = HashMap::with_capacity(raw.len());
         let mut ids = HashMap::with_capacity(raw.len());
         for (s, v) in raw {
             let id = v.scalar()?.parse()?;
@@ -143,6 +187,12 @@ impl Tokenizer {
             merged.push_str(b);
             merges.insert((get(a)?, get(b)?), (rank, get(&merged)?));
         }
+        let whole_pieces = lookup_whole.then(|| {
+            decoded
+                .iter()
+                .map(|(&id, bytes)| (bytes.clone(), id))
+                .collect()
+        });
         let mut added: [Vec<(String, usize)>; 256] = std::array::from_fn(|_| Vec::new());
         for v in root.get("added_tokens")?.arr()? {
             let s = v.get("content")?.text()?;
@@ -170,6 +220,7 @@ impl Tokenizer {
             .find(|s| s.contains(r"\p{N}{1,3}"))
             .map_or(1, |_| 3);
         Ok(Self {
+            whole_pieces,
             include_marks: false,
             normalize_nfc,
             number_group,
@@ -205,6 +256,10 @@ impl Tokenizer {
         let n = s.len();
         if n == 1 {
             out.push(self.byte_ids[s[0] as usize]);
+            return;
+        }
+        if let Some(id) = self.whole_pieces.as_ref().and_then(|vocab| vocab.get(s)) {
+            out.push(*id);
             return;
         }
         let PieceScratch {

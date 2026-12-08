@@ -71,6 +71,20 @@ struct TextStream {
     pending: Vec<u8>,
 }
 impl TextStream {
+    fn verified_token(
+        &mut self,
+        tokenizer: &dyn TokenBytes,
+        id: usize,
+        eos: &[usize],
+        stops: &[String],
+        delta: &mut impl FnMut(&str) -> bool,
+    ) -> R<Option<StopReason>> {
+        if eos.contains(&id) {
+            return Ok(Some(StopReason::Eos(id)));
+        }
+        Ok(self.emit(tokenizer.token_bytes(id)?, stops, false, delta))
+    }
+
     fn emit(
         &mut self,
         bytes: &[u8],
@@ -118,6 +132,61 @@ impl TextStream {
         hit.map(|_| StopReason::StopSequence)
     }
 }
+/// Stream verified prompt-lookup tokens using the same UTF-8 and stop buffering as a session.
+pub fn generate_ngram_stream(
+    model: &mut QwenModel,
+    tokenizer: &dyn TokenBytes,
+    prompt: &[usize],
+    params: &GenerateParams,
+    draft_tokens: usize,
+    mut delta: impl FnMut(&str) -> bool,
+) -> R<(Generation, crate::SpeculativeStats)> {
+    if params.stop_sequences.iter().any(String::is_empty) || params.repetition_penalty != 1. {
+        return Err("invalid stop sequence or unsupported N-gram repetition penalty".into());
+    }
+    let mut eos = model.config().eos_token_ids.clone();
+    eos.extend_from_slice(&params.eos_token_ids);
+    let mut stream = TextStream::default();
+    let mut reason = StopReason::MaxTokens;
+    let mut out = crate::speculative::generate_with_callback(
+        model,
+        None,
+        prompt,
+        params.max_tokens,
+        crate::SpeculativeMethod::Ngram {
+            min_n: 1,
+            max_n: 4,
+            draft_tokens,
+        },
+        params.sampler,
+        None,
+        |id| {
+            if let Some(stop) =
+                stream.verified_token(tokenizer, id, &eos, &params.stop_sequences, &mut delta)?
+            {
+                reason = stop;
+                return Ok(false);
+            }
+            Ok(true)
+        },
+    )?;
+    if matches!(reason, StopReason::Eos(_)) {
+        out.tokens.pop();
+    }
+    if matches!(reason, StopReason::Eos(_) | StopReason::MaxTokens) {
+        if let Some(stop) = stream.emit(&[], &params.stop_sequences, true, &mut delta) {
+            reason = stop;
+        }
+    }
+    let generation = Generation {
+        tokens: out.tokens,
+        reason,
+        reused: 0,
+        prefilled: prompt.len(),
+    };
+    Ok((generation, out.stats))
+}
+
 pub struct Session<'a> {
     model: &'a mut QwenModel,
     tokenizer: &'a dyn TokenBytes,
@@ -296,6 +365,39 @@ mod tests {
                 assert_eq!(text, "日本語🍣 English");
             }
         }
+    }
+    #[test]
+    fn verified_tokens_emit_before_stopping() {
+        struct Pieces;
+        impl TokenBytes for Pieces {
+            fn token_bytes(&self, id: usize) -> R<&[u8]> {
+                Ok([&b"go"[..], b"ST", b"OPtail"][id])
+            }
+        }
+        for (ids, expected, reason) in [
+            (vec![0, 3, 99], "go", StopReason::Eos(3)),
+            (vec![0, 1, 2, 99], "go", StopReason::StopSequence),
+        ] {
+            let mut text = String::new();
+            let mut stream = TextStream::default();
+            let hit = ids.into_iter().find_map(|id| {
+                let stop = stream
+                    .verified_token(&Pieces, id, &[3], &["STOP".into()], &mut |s| {
+                        text.push_str(s);
+                        true
+                    })
+                    .unwrap();
+                assert_eq!(text, expected);
+                stop
+            });
+            assert_eq!(hit, Some(reason));
+        }
+        assert_eq!(
+            TextStream::default()
+                .verified_token(&Pieces, 0, &[], &[], &mut |_| false)
+                .unwrap(),
+            Some(StopReason::Cancelled)
+        );
     }
     #[test]
     fn penalty_changes_sign_correctly() {

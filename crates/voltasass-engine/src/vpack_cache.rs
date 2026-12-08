@@ -102,6 +102,30 @@ impl<'a> Reader<'a> {
     }
 }
 
+fn validate_save(mtp_layers: usize, context: usize, position_limit: usize) -> LoadResult<()> {
+    if mtp_layers != 0 {
+        return Err("vpack cannot store resident MTP layers".into());
+    }
+    if position_limit < context {
+        return Err("position limit below resident context".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vpack_rejects_resident_mtp() {
+        assert!(validate_save(0, 8, 8).is_ok());
+        assert!(validate_save(1, 8, 8)
+            .unwrap_err()
+            .to_string()
+            .contains("MTP"));
+    }
+}
+
 /// Save immutable weights only (never live KV/graphs). `tokenizer` is the
 /// optional tokenizer.json of this checkpoint. The position limit belongs to
 /// the architecture, not to the scratch capacity used while converting it.
@@ -111,9 +135,7 @@ pub fn save(
     tokenizer: Option<&Path>,
     position_limit: usize,
 ) -> LoadResult<()> {
-    if position_limit < model.c.max_seq_len {
-        return Err("position limit below resident context".into());
-    }
+    validate_save(model.num_mtp_layers(), model.c.max_seq_len, position_limit)?;
     fs::create_dir_all(dir)?;
     if fs::read_dir(dir)?.next().is_some() {
         return Err("save-vpack destination must be empty".into());

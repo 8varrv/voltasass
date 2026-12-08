@@ -54,18 +54,18 @@ impl Instruction {
         }
     }
 
-    /// Set write dependency scoreboard (0..=7, where 7 = none).
+    /// Set write dependency scoreboard (0..=5, or 7 = none).
     pub fn with_write_sb(self, sb: u8) -> Self {
-        assert!(sb <= 7, "write_sb must be in 0..=7");
+        assert!(matches!(sb, 0..=5 | 7), "write_sb must be in 0..=5 or 7");
         Self {
             hi: (self.hi & !(7 << 46)) | (u64::from(sb) << 46),
             ..self
         }
     }
 
-    /// Set read dependency scoreboard (0..=7, where 7 = none).
+    /// Set read dependency scoreboard (0..=5, or 7 = none).
     pub fn with_read_sb(self, sb: u8) -> Self {
-        assert!(sb <= 7, "read_sb must be in 0..=7");
+        assert!(matches!(sb, 0..=5 | 7), "read_sb must be in 0..=5 or 7");
         Self {
             hi: (self.hi & !(7 << 49)) | (u64::from(sb) << 49),
             ..self

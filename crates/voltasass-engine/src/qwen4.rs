@@ -11,9 +11,8 @@ use std::{
 };
 use voltasass_kernels_attn::SplitKvD256DevLenRunner;
 use voltasass_kernels_gemm::{
-    build_moe_k32_down_indexed_cubin, build_moe_k32_paired_swiglu_indexed_cubin,
-    build_moe_router_logits_f32_cubin, build_moe_softmax_topk_f32_cubin,
-    build_moe_weighted_reduce_device_gate_cubin,
+    build_moe_k32_n8_indexed_cubin, build_moe_softmax_topk_f32_cubin,
+    build_qwen4_router_shared_gate_cubin, build_w4a16_qpn_k32_shape_variant, K32Output,
 };
 const H: usize = 2048;
 const VOCAB: usize = 248320;
@@ -27,7 +26,7 @@ struct Op {
 }
 impl Op {
     fn run(&self, e: &DecodeEngine, args: &[u64]) -> R<()> {
-        let mut argv = [ptr::null_mut(); 8];
+        let mut argv = [ptr::null_mut(); 9];
         for (dst, arg) in argv.iter_mut().zip(args) {
             *dst = ptr::from_ref(arg).cast_mut().cast();
         }
@@ -83,7 +82,6 @@ struct Kernels {
     router_topk: CudaFunction,
     paired: CudaFunction,
     down: CudaFunction,
-    reduce: CudaFunction,
     zero: CudaFunction,
     attn: SplitKvD256DevLenRunner,
     splits: u32,
@@ -166,23 +164,16 @@ impl Qwen4Model {
         for k in [
             ops::embed_k16(),
             ops::hc_stream_norm_4x2048(),
-            ops::hc_silu_div4(true),
-            ops::hc_silu_div4(false),
             ops::hc_read_collapse(),
-            ops::hc_inject_4x2048(),
+            ops::hc_inject_norm(false),
             ops::ple_gate(),
             ops::ple_conv(true),
-            ops::gdn_conv4(),
-            ops::gdn_l2(),
-            ops::gdn_gates(),
+            ops::gdn_conv4_l2_gates(),
             ops::gdn_recurrence(),
             ops::gdn_output_norm(),
-            ops::qsa_q_norm(),
-            ops::qsa_k_norm(),
-            ops::qsa_rope(false, capacity as u32, true),
-            ops::qsa_rope(true, capacity as u32, true),
+            ops::qsa_prep(capacity as u32),
+            ops::hc_inject_norm(true),
             ops::dot_rows(64, false),
-            ops::dot_rows(1, true),
         ] {
             point.insert(
                 k.manifest.name.clone(),
@@ -201,7 +192,41 @@ impl Qwen4Model {
                 }
                 let key = (weight.rows, weight.columns, name == "ffn_gate_shexp.weight");
                 if let std::collections::hash_map::Entry::Vacant(slot) = gem.entry(key) {
-                    let (m, b, cfg) = select_w4a16_qpn_k32_gemv_cubin(key.0, key.1, key.2);
+                    let (m, b, cfg) = match key {
+                        (256 | 260, 8192, false) => {
+                            let (m, b) = voltasass_kernels_gemm::build_qwen4_hc_down_multiwarp(4);
+                            (
+                                m,
+                                b,
+                                GemvLaunchConfig {
+                                    grid: [(key.0 as u32).div_ceil(4), 1, 1],
+                                    block: [256, 1, 1],
+                                    warps: 8,
+                                    sub_k: 8,
+                                },
+                            )
+                        }
+                        (8192, 256, false) | (2048, 512, false) | (512 | 2048, 2048, false) => {
+                            let (m, b) = build_w4a16_qpn_k32_shape_variant(
+                                key.0,
+                                key.1,
+                                K32Output::Store,
+                                4,
+                                4,
+                            );
+                            (
+                                m,
+                                b,
+                                GemvLaunchConfig {
+                                    grid: [(key.0 as u32).div_ceil(32) * 4, 1, 1],
+                                    block: [128, 1, 1],
+                                    warps: 4,
+                                    sub_k: 4,
+                                },
+                            )
+                        }
+                        _ => select_w4a16_qpn_k32_gemv_cubin(key.0, key.1, key.2),
+                    };
                     slot.insert((load((m, b))?, cfg));
                 }
             }
@@ -209,15 +234,14 @@ impl Qwen4Model {
         let splits = (capacity as u32)
             .div_ceil(8)
             .next_power_of_two()
-            .clamp(2, 32);
+            .clamp(2, if capacity <= 128 { 4 } else { 32 });
         let ops = Kernels {
             point,
             gem,
-            router_logits: load(build_moe_router_logits_f32_cubin())?,
+            router_logits: load(build_qwen4_router_shared_gate_cubin())?,
             router_topk: load(build_moe_softmax_topk_f32_cubin(256, 8))?,
-            paired: load(build_moe_k32_paired_swiglu_indexed_cubin())?,
-            down: load(build_moe_k32_down_indexed_cubin())?,
-            reduce: load(build_moe_weighted_reduce_device_gate_cubin())?,
+            paired: load(build_moe_k32_n8_indexed_cubin(true))?,
+            down: load(build_moe_k32_n8_indexed_cubin(false))?,
             zero: load(super::hybrid::ops::zero_state())?,
             attn: ops::qsa_attention(&ctx, capacity as u32, splits)?,
             splits,
@@ -255,31 +279,25 @@ impl Qwen4Model {
         let k = w.columns as u32;
         launch_grid!(self.e,f,cfg.grid,cfg.block[0];x,w.buffer.device_ptr(),y,n,k,n.next_multiple_of(32)*k/2,k)
     }
-    fn hc(&self, w: &Weights, stem: &str, inject: bool) -> R<()> {
+    fn hc(&self, w: &Weights, stem: &str, inject: bool, needs_norm: bool) -> R<()> {
         let p = DeviceBuffer::device_ptr;
         let s = &self.s;
-        self.op(
-            "hc_stream_norm_4x2048",
-            &[
-                p(&s.streams),
-                p(&s.norm),
-                p(&w[&format!("{stem}_norm.weight")].buffer),
-            ],
-        )?;
+        if needs_norm {
+            self.op(
+                "hc_stream_norm_4x2048",
+                &[
+                    p(&s.streams),
+                    p(&s.norm),
+                    p(&w[&format!("{stem}_norm.weight")].buffer),
+                ],
+            )?;
+        }
         let down = if inject { "down_inject" } else { "down" };
         self.proj(
             &w[&format!("{stem}_{down}.weight")],
             p(&s.norm),
             p(&s.down),
             false,
-        )?;
-        self.op(
-            if inject {
-                "hc_down_inject_div4"
-            } else {
-                "hc_silu_div4"
-            },
-            &[p(&s.down)],
         )?;
         self.proj(
             &w[&format!("{stem}_up.weight")],
@@ -297,14 +315,6 @@ impl Qwen4Model {
         self.op(
             "hc_stream_norm_4x2048",
             &[p(&s.up), p(&s.up), p(&w["ple_norm_key.weight"].buffer)],
-        )?;
-        self.op(
-            "hc_stream_norm_4x2048",
-            &[
-                p(&s.streams),
-                p(&s.norm),
-                p(&w["ple_norm_query.weight"].buffer),
-            ],
         )?;
         self.op("ple_gate", &[p(&s.up), p(&s.norm), p(&s.y), p(&s.input)])?;
         self.op(
@@ -341,21 +351,20 @@ impl Qwen4Model {
             Cache::Gdn(state) => {
                 self.proj(&w["attn_qkv_gate.weight"], x, input, false)?;
                 self.op(
-                    "qwen4_gdn_conv4",
-                    &[
-                        input,
-                        wp("ssm_conv1d.weight"),
-                        p(state) + (STATE * 4) as u64,
-                    ],
-                )?;
-                self.op("qwen4_gdn_l2", &[input, input])?;
-                self.op(
                     "qwen4_beta_alpha",
                     &[x, wp("ssm_beta_alpha.weight"), p(&s.params)],
                 )?;
                 self.op(
-                    "qwen4_gdn_gates",
-                    &[p(&s.params), wp("ssm_a"), wp("ssm_dt.bias"), p(&s.gates)],
+                    "qwen4_gdn_conv4_l2_gates",
+                    &[
+                        input,
+                        wp("ssm_conv1d.weight"),
+                        p(state) + (STATE * 4) as u64,
+                        p(&s.params),
+                        wp("ssm_a"),
+                        wp("ssm_dt.bias"),
+                        p(&s.gates),
+                    ],
                 )?;
                 self.op("qwen4_gdn_recurrence", &[input, p(&s.gates), p(state), mix])?;
                 self.op(
@@ -369,19 +378,18 @@ impl Qwen4Model {
                 self.proj(&w["attn_k.weight"], x, p(&s.k), false)?;
                 self.proj(&w["attn_v.weight"], x, p(&s.v), false)?;
                 self.op(
-                    "qwen4_qsa_q_norm",
-                    &[input, p(&s.q), wp("attn_q_norm.weight")],
-                )?;
-                self.op(
-                    "qwen4_qsa_k_norm",
-                    &[p(&s.k), p(&s.k), wp("attn_k_norm.weight")],
-                )?;
-                let cos = p(&s.step) + 24;
-                let sin = cos + 128;
-                self.op("qwen4_qsa_rotate_q", &[p(&s.q), p(&s.q), cos, sin])?;
-                self.op(
-                    "qwen4_qsa_append_kv",
-                    &[p(&s.k), p(kc), cos, sin, p(&s.v), p(vc), p(&s.step) + 4],
+                    "qwen4_qsa_prep",
+                    &[
+                        input,
+                        p(&s.k),
+                        p(&s.v),
+                        wp("attn_q_norm.weight"),
+                        wp("attn_k_norm.weight"),
+                        p(&s.q),
+                        p(kc),
+                        p(vc),
+                        p(&s.step),
+                    ],
                 )?;
                 unsafe {
                     self.ops.attn.launch_with_gate(
@@ -402,14 +410,14 @@ impl Qwen4Model {
         };
         self.proj(&w[out], mix, p(&s.y), false)
     }
-    fn moe(&self, w: &Weights) -> R<()> {
+    fn moe(&self, w: &Weights, next_gamma: &Weight) -> R<()> {
         let p = DeviceBuffer::device_ptr;
         let s = &self.s;
         let x = p(&s.x);
         let ids = p(&s.ids);
         let weights = p(&s.weights);
         let rlogits = p(&s.router_logits);
-        launch!(self.e,self.ops.router_logits,256,128;x,p(&w["ffn_gate_inp.weight"].buffer),rlogits)?;
+        launch!(self.e,self.ops.router_logits,257,128;x,p(&w["ffn_gate_inp.weight"].buffer),rlogits,p(&w["ffn_gate_inp_shexp.weight"].buffer),p(&s.shared_gate))?;
         launch!(self.e,self.ops.router_topk,1,256;rlogits,ids,weights)?;
         for (name, kernel, src, dst) in [
             ("ffn_gate_exps.weight", &self.ops.paired, x, p(&s.mid)),
@@ -423,19 +431,23 @@ impl Qwen4Model {
             let weight = &w[name];
             let n = weight.rows as u32;
             let k = weight.columns as u32;
-            launch_grid!(self.e,kernel,[2*n.div_ceil(32),8,1],128;src,p(&weight.buffer),dst,n,k,n*k/2,k,ids,weight.expert_stride_bytes as u64)?;
+            launch_grid!(self.e,kernel,[4*n.div_ceil(32),8,1],128;src,p(&weight.buffer),dst,n,k,n*k/2,k,ids,weight.expert_stride_bytes as u64)?;
         }
         self.proj(&w["ffn_gate_shexp.weight"], x, p(&s.mid), true)?;
         self.proj(&w["ffn_down_shexp.weight"], p(&s.mid), p(&s.shared), false)?;
         self.op(
-            "qwen4_shared_gate",
+            "qwen4_moe_reduce_hc_inject_norm",
             &[
-                x,
-                p(&w["ffn_gate_inp_shexp.weight"].buffer),
+                p(&s.streams),
+                p(&s.down) + 1024,
+                p(&s.partials),
+                p(&next_gamma.buffer),
+                p(&s.norm),
+                weights,
+                p(&s.shared),
                 p(&s.shared_gate),
             ],
-        )?;
-        launch!(self.e,self.ops.reduce,16,128;p(&s.partials),weights,p(&s.y),H as u32,8u32,p(&s.shared),p(&s.shared_gate))
+        )
     }
     fn forward(&self, head: bool) -> R<()> {
         let s = &self.s;
@@ -449,21 +461,29 @@ impl Qwen4Model {
             if i == 1 {
                 self.ple(w)?;
             }
-            self.hc(w, "hc_attn", true)?;
+            self.hc(w, "hc_attn", true, i <= 1)?;
             self.mixer(w, cache)?;
             self.op(
-                "hc_inject_4x2048",
-                &[p(&s.streams), p(&s.down) + 1024, p(&s.y)],
+                "qwen4_hc_inject_norm",
+                &[
+                    p(&s.streams),
+                    p(&s.down) + 1024,
+                    p(&s.y),
+                    p(&w["hc_ffn_norm.weight"].buffer),
+                    p(&s.norm),
+                ],
             )?;
-            self.hc(w, "hc_ffn", true)?;
-            self.moe(w)?;
-            self.op(
-                "hc_inject_4x2048",
-                &[p(&s.streams), p(&s.down) + 1024, p(&s.y)],
-            )?;
+            self.hc(w, "hc_ffn", true, false)?;
+            // PLE consumes the first MoE update before layer one's attention.
+            let next_gamma = match self.w.layers.get(i + 1) {
+                Some(next) if i == 0 => &next["ple_norm_query.weight"],
+                Some(next) => &next["hc_attn_norm.weight"],
+                None => &self.w.global["output_hc_norm.weight"],
+            };
+            self.moe(w, next_gamma)?;
         }
         if head {
-            self.hc(&self.w.global, "output_hc", false)?;
+            self.hc(&self.w.global, "output_hc", false, false)?;
             self.proj(
                 &self.w.global["output.weight"],
                 p(&s.x),
@@ -521,7 +541,7 @@ impl Qwen4Model {
                 (pos32 + 3) % 9,
                 (pos32 + 6) % 9,
             ]);
-            let (cos, sin) = ops::qsa_angles([pos32; 3]);
+            let (cos, sin) = ops::qsa_angles_with_base([pos32; 3], self.w.rope_freq_base);
             step[6..38].copy_from_slice(&cos.map(f32::to_bits));
             step[38..].copy_from_slice(&sin.map(f32::to_bits));
             // The previous iteration completed its transfer before these staging buffers are reused.

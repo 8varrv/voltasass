@@ -317,6 +317,12 @@ fn build_splitkv_merge_f32(devpos: bool, dim: u32, gated: bool) -> (KernelManife
     c.op(mov(20, 18));
     c.op(mov(21, 19));
     c.op(mov(5, 3));
+    let no_records = devpos.then(|| {
+        c.alu(isetp_u32(0, Compare::Eq, 3, RZ), 12);
+        let branch = c.0.len();
+        c.op(nop());
+        branch
+    });
     // Ping-pong max_loop: keep 2 LDG.E.32 in flight (R30 on sb 0, R32 on sb 1).
     c.prod_r(ldg(30, 20, Width::B32, Scope::Sys), 0, 5, 1);
     let max_loop = c.0.len();
@@ -335,12 +341,16 @@ fn build_splitkv_merge_f32(devpos: bool, dim: u32, gated: bool) -> (KernelManife
     c.back_pred(max_loop, 2);
     c.branch_at_neg(max_exit_a, c.0.len(), 2);
 
+    // R26 already holds -inf on the zero-split path. Reuse the empty epilogue.
+    if let Some(branch) = no_records {
+        c.branch_at(branch, c.0.len(), 0);
+    }
     c.alu(mov(27, RZ), 1);
     for j in 44..44 + (dim / 32) as u8 {
         c.alu(mov(j, RZ), 1);
     }
     // All splits empty: avoid exp(-inf - -inf) and division by zero.
-    c.alu(isetp_u32(0, Compare::Eq, 26, 8), 6);
+    c.alu(isetp_u32(0, Compare::Eq, 26, 8), 12);
     let empty = c.0.len();
     c.op(nop());
     c.alu(mov(5, 3), 6);
@@ -986,5 +996,32 @@ impl PagedKvDecode {
         };
         args[n..n + 6].copy_from_slice(&shape);
         unsafe { r.enqueue(stream, r.splits, out, lse, None, &mut args[..n + 6]) }
+    }
+}
+
+#[cfg(test)]
+mod regression {
+    use super::*;
+
+    #[test]
+    fn empty_device_prefix_bypasses_workspace_load() {
+        let (_, image) = build_gqa_decode_splitkv_merge_devpos_f32_cubin();
+        let offset = |ins: Instruction| image.windows(8).position(|w| w == ins.lo.to_le_bytes()).unwrap();
+        let guard = offset(isetp_u32(0, Compare::Eq, 3, RZ)) + 16;
+        let first_load = offset(ldg(30, 20, Width::B32, Scope::Sys));
+        let init = offset(mov(27, RZ));
+        assert!(guard < first_load && first_load < init);
+        let branch = bra((init - guard - 16) as i64).pred(0, false).with_stall(0);
+        assert_eq!(image[guard..guard + 16], branch.bytes());
+        assert_eq!(image[guard - 16..guard], isetp_u32(0, Compare::Eq, 3, RZ).with_stall(12).bytes());
+        assert!(offset(mov32i(8, f32::NEG_INFINITY.to_bits())) < guard);
+        for reg in 44..48 {
+            assert!(offset(mov(reg, RZ)) >= init);
+        }
+        let all_empty = offset(isetp_u32(0, Compare::Eq, 26, 8)) + 16;
+        let output = offset(stg(22, 44, Width::B128, Scope::Sys));
+        let store_empty = bra((output - all_empty - 16) as i64).pred(0, false).with_stall(0);
+        assert_eq!(image[all_empty..all_empty + 16], store_empty.bytes());
+        assert!(offset(stg(24, 26, Width::B32, Scope::Sys).pred(1, false)) > output);
     }
 }

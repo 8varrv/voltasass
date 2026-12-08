@@ -108,6 +108,14 @@ impl Vpack {
     /// Assemble a `Vpack` from a pre-built manifest and payload (e.g. parallel N32-slab packing).
     pub fn from_parts(manifest: VpackManifest, payload: Vec<u8>) -> PackResult<Self> {
         let [n, k] = manifest.logical_shape;
+        if manifest.format_version != 1 || manifest.layout_version != 1 {
+            return Err("unsupported Vpack version");
+        }
+        match manifest.layout_id {
+            PAIRED_LAYOUT | PAIRED_K32_LAYOUT if n % 2 != 0 => return Err("expected paired rows"),
+            QPN_LAYOUT | QPN_K32_LAYOUT | PAIRED_LAYOUT | PAIRED_K32_LAYOUT => {}
+            _ => return Err("unsupported QPN layout"),
+        }
         let (pn, pk) = physical(n, k, manifest.group_size)?;
         if manifest.physical_shape != [pn, pk] {
             return Err("physical shape mismatch");
@@ -119,6 +127,14 @@ impl Vpack {
         }
         if payload.len() != expected_code + expected_scale {
             return Err("payload length mismatch");
+        }
+        if !manifest.packed_sha256.eq_ignore_ascii_case(&sha256_hex(&payload)) {
+            return Err("packed SHA-256 mismatch");
+        }
+        for pair in payload[expected_code..].chunks_exact(2) {
+            if !(1..0x7c00).contains(&u16::from_le_bytes([pair[0], pair[1]])) {
+                return Err("expected positive finite FP16 scale");
+            }
         }
         Ok(Self { manifest, payload })
     }
@@ -549,6 +565,31 @@ mod tests {
         assert_eq!(v.manifest.layout_id, PAIRED_LAYOUT);
         assert_eq!(dequantize_q4s_to_f64(&v), [7., -8., 14., -16.]);
     }
+    #[test]
+    fn from_parts_validates_manifest_and_payload() {
+        let v = quantize_q4s_qpn(&[1.0], 1, 1, 32).unwrap();
+        let m = v.manifest();
+        for invalid in [
+            VpackManifest { format_version: 2, ..m.clone() },
+            VpackManifest { layout_version: 0, ..m.clone() },
+            VpackManifest { layout_id: "unknown", ..m.clone() },
+            VpackManifest { layout_id: PAIRED_LAYOUT, ..m.clone() },
+            VpackManifest { layout_id: PAIRED_K32_LAYOUT, ..m.clone() },
+        ] {
+            assert!(Vpack::from_parts(invalid, v.payload.clone()).is_err());
+        }
+        assert!(Vpack::from_parts(m.clone(), v.payload.clone()).is_ok());
+        let mut corrupt = v.payload.clone();
+        corrupt[0] ^= 1;
+        assert!(Vpack::from_parts(m.clone(), corrupt).is_err());
+        for bits in [0u16, 0x8000, 0xbc00, 0x7c00, 0x7e00] {
+            let mut bytes = v.payload.clone();
+            bytes[m.code_bytes..][..2].copy_from_slice(&bits.to_le_bytes());
+            let manifest = VpackManifest { packed_sha256: sha256_hex(&bytes), ..m.clone() };
+            assert!(Vpack::from_parts(manifest, bytes).is_err());
+        }
+    }
+
     #[test]
     fn invalid_shape_code_scale_and_weight_rejected() {
         for x in [f32::NAN, f32::INFINITY, f32::MAX, f32::MIN_POSITIVE] {

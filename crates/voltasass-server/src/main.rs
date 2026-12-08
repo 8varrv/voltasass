@@ -56,7 +56,7 @@ impl Routes {
                 _ => {}
             }
             let received = Instant::now();
-            let req = match http::read_with_buffer(&mut reader, &mut header) {
+            let req = match http::read_with_buffer(&mut reader, &mut header, &mut conn.socket) {
                 Ok(req) => req,
                 Err(e) => {
                     conn.keep_alive = false;

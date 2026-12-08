@@ -115,6 +115,8 @@ impl MtpModule {
         }
         e.stream().synchronize()?;
         self.prev_hidden.copy_from(prev_hidden)?;
+        // Wait for pageable HtoD to finish before the nonblocking stream reads it.
+        e.ctx.synchronize()?;
         let prev_ptr = self.prev_hidden.device_ptr();
         self.forward_step_ptr(e, embeddings, prev_ptr, token_id, pos, eps)
     }

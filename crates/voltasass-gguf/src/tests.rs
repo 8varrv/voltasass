@@ -207,9 +207,8 @@ fn v2_v3_metadata_and_random_tensor_reads() {
         fs::write(&path, &b[..b.len() - 1]).unwrap();
         assert_eq!(
             Gguf::open(&path)
-                .unwrap()
-                .read_tensor("last")
-                .unwrap_err()
+                .err()
+                .expect("open accepted a truncated tensor")
                 .kind(),
             ErrorKind::UnexpectedEof
         );

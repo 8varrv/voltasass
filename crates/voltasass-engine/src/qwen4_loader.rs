@@ -16,6 +16,22 @@ fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
+const ROPE_BASE_KEY: &str = "qwen4exp.rope.freq_base";
+
+fn rope_base(value: Option<&Value>) -> io::Result<f64> {
+    let base = match value {
+        None => return Ok(10_000_000.0),
+        Some(Value::F32(x)) => f64::from(*x),
+        Some(Value::F64(x)) => *x,
+        _ => return Err(invalid(ROPE_BASE_KEY)),
+    };
+    if base.is_finite() && base > 0.0 && (base.powf(-31. / 32.) * 2047.).is_finite() {
+        Ok(base)
+    } else {
+        Err(invalid(ROPE_BASE_KEY))
+    }
+}
+
 fn integer(v: &Value) -> Option<u64> {
     match v {
         Value::U64(x) => Some(*x),
@@ -102,6 +118,7 @@ pub struct Weight {
 }
 pub type Weights = BTreeMap<String, Weight>;
 pub struct Qwen4Weights {
+    pub rope_freq_base: f64,
     pub ple: HostPle,
     pub global: Weights,
     pub layers: Vec<Weights>,
@@ -298,6 +315,7 @@ pub fn load(path: impl AsRef<Path>, ctx: &CudaContext) -> ResultT<Qwen4Weights> 
             return Err(invalid(format!("incompatible qwen4exp.{key}")).into());
         }
     }
+    let rope_freq_base = rope_base(g.metadata.get(ROPE_BASE_KEY))?;
     let config = Lexicon::from_gguf(&g)?;
     let table = read(&mut g, "per_layer_token_embd.weight", &[128, 160003584])?;
     if table.ty != 20 {
@@ -393,6 +411,7 @@ pub fn load(path: impl AsRef<Path>, ctx: &CudaContext) -> ResultT<Qwen4Weights> 
         layers.push(std::mem::take(&mut group.weights));
     }
     Ok(Qwen4Weights {
+        rope_freq_base,
         ple,
         global,
         layers,
@@ -403,6 +422,26 @@ pub fn load(path: impl AsRef<Path>, ctx: &CudaContext) -> ResultT<Qwen4Weights> 
 mod tests {
     use super::*;
     use voltasass_pack::{quantize_paired_gate_up, quantize_q4s_qpn, repack_k16_to_k32};
+
+    #[test]
+    fn rope_metadata() {
+        assert_eq!(rope_base(None).unwrap(), 1e7);
+        for v in [Value::F32(1234.5), Value::F64(1234.5)] {
+            let base = rope_base(Some(&v)).unwrap();
+            let (cos, _) = crate::qwen4_ops::qsa_angles_with_base([2; 3], base);
+            assert_eq!(cos[16], (2.0 / 1234.5_f64.sqrt()).cos() as f32);
+        }
+        for v in [
+            Value::F32(0.),
+            Value::F64(-1.),
+            Value::F32(f32::NAN),
+            Value::F64(f64::INFINITY),
+            Value::F64(f64::from_bits(1)),
+            Value::String("10000".into()),
+        ] {
+            assert!(rope_base(Some(&v)).is_err());
+        }
+    }
 
     #[test]
     fn packed_expert_strides_and_partial_tiles() {

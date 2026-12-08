@@ -268,6 +268,7 @@ pub fn build_w4a16_subtile_cubin(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Epilogue {
+    HcDown,
     Store,
     Paired,
     Atomic,
@@ -360,6 +361,7 @@ fn build(
         } else if k32 {
             match epilogue {
                 Epilogue::Store => "w4a16_qpn_k32_gemv",
+                Epilogue::HcDown => "qwen4_k32_hc_down",
                 Epilogue::Residual => "w4a16_qpn_k32_gemv_add",
                 Epilogue::Paired => "w4a16_qpn_k32_paired_swiglu",
                 Epilogue::Atomic => unreachable!(),
@@ -1216,7 +1218,7 @@ fn split_body(
         b.setup(lop3(30, 23, 25, RZ, 0xc0));
         b.compare(0, Compare::Ne, 30, RZ);
         b.setup(exit().pred(0, false));
-        swiglu(b, 41, 42);
+        silu(b, 41, Some(42));
     } else if sub_k > 1 {
         b.setup(mov32i(30, (32 / sub_k) * 4));
         b.compare(0, Compare::Ge, 38, 30);
@@ -1225,6 +1227,19 @@ fn split_body(
     if atomic_reduce {
         b.setup(red_add_f32(6, 41, 0).pred(1, false));
     } else {
+        if epilogue == Epilogue::HcDown {
+            // The first 256 rows span eight N32 panels (32 N8 CTAs).
+            // The optional final four injection rows only receive the scale.
+            b.load(s2r(29, Special::CtaidX), 0);
+            b.setup(mov32i(28, 0.25f32.to_bits()));
+            b.wait(1);
+            b.setup(fmul(41, 41, 28));
+            b.setup(mov32i(28, 32));
+            b.compare(0, Compare::Ge, 29, 28);
+            let tail = b.placeholder();
+            silu(b, 41, None);
+            b.patch(tail, b.pos(), 0);
+        }
         if epilogue == Epilogue::Residual {
             b.load(ldg(42, 6, Width::B32, Scope::Gpu).pred(1, false), 0);
             b.sched(fadd(41, 41, 42).pred(1, false), 6, 7, 1);
@@ -1234,21 +1249,30 @@ fn split_body(
     b.setup(exit());
 }
 
-fn swiglu(b: &mut Code, gate: u8, up: u8) {
-    b.setup(mov32i(28, (-std::f32::consts::LOG2_E).to_bits()));
-    b.setup(fmul(28, gate, 28));
-    b.load(mufu(29, 28, Mufu::Ex2), 0);
-    b.wait(1);
+// Optionally fuse the up projection. For negative gates split exp(-abs(gate))
+// into two factors so EX2 can still represent both factors around gate = -90.
+fn silu(b: &mut Code, gate: u8, up: Option<u8>) {
+    b.setup(mov32i(28, 0x8000_0000));
+    b.compare(0, Compare::Ge, gate, 28); // IEEE sign bit
+    b.setup(lop3(29, gate, 28, RZ, 0x30)); // gate bits & !sign
+    b.setup(mov32i(28, (-0.5 * std::f32::consts::LOG2_E).to_bits()));
+    b.setup(fmul(29, 29, 28));
+    b.load(mufu(29, 29, Mufu::Ex2), 0);
     b.setup(mov32i(28, 1f32.to_bits()));
-    b.setup(fadd(29, 29, 28));
-    b.load(mufu(29, 29, Mufu::Rcp), 0);
     b.wait(1);
-    b.setup(fmul(gate, gate, 29));
-    b.setup(fmul(gate, gate, up));
+    b.setup(ffma(28, 29, 29, 28)); // 1 + exp(-abs(gate))
+    b.load(mufu(28, 28, Mufu::Rcp), 0);
+    b.setup(fmul(gate, gate, 29).pred(0, false));
+    let second = up.unwrap_or(gate);
+    b.setup(fmul(second, second, 29).pred(0, false));
+    b.sched(fmul(gate, gate, 28), 8, 7, 1);
+    if let Some(up) = up {
+        b.setup(fmul(gate, gate, up));
+    }
 }
 
 /// Stage two: `(partials, c, logical_N)`, 128 threads/CTA. One thread
-/// per output (N/2 for paired). Each accumulator follows ascending split.
+/// per output (N/2 for paired). Paired mode exits on odd N. Each accumulator follows ascending split.
 pub fn build_w4a16_splitk_merge_f32(splits: u32, paired: bool) -> (KernelManifest, Vec<u8>) {
     assert!(matches!(splits, 2 | 4 | 8));
     let m = KernelManifest {
@@ -1281,10 +1305,18 @@ pub fn build_w4a16_splitk_merge_f32(splits: u32, paired: bool) -> (KernelManifes
     b.setup(imad(7, 8, 9, 7));
     b.setup(imad_wide(4, 7, 10, 4));
     if paired {
+        b.setup(mov32i(11, 1));
+        b.setup(lop3(11, 6, 11, RZ, 0xc0));
+        b.compare(0, Compare::Ne, 11, RZ);
+        b.setup(exit().pred(0, false));
+        b.setup(shr(11, 6, 1));
+        b.compare(0, Compare::Ge, 7, 11);
+        b.setup(exit().pred(0, false));
         b.setup(iadd3(7, 7, 7, RZ));
+    } else {
+        b.compare(0, Compare::Ge, 7, 6);
+        b.setup(exit().pred(0, false));
     }
-    b.compare(0, Compare::Ge, 7, 6);
-    b.setup(exit().pred(0, false));
     for s in 0..splits {
         let addr = 32 + 2 * s as u8;
         b.setup(imad_wide(addr, 7, 10, 2));
@@ -1306,10 +1338,40 @@ pub fn build_w4a16_splitk_merge_f32(splits: u32, paired: bool) -> (KernelManifes
         }
     }
     if paired {
-        swiglu(&mut b, 16, 17);
+        silu(&mut b, 16, Some(17));
     }
     b.setup(stg(4, 16, Width::B32, Scope::Gpu));
     b.setup(exit());
     let image = emit_cubin(&m, &b.0);
     (m, image)
+}
+
+#[cfg(test)]
+mod regression {
+    use super::*;
+
+    #[test]
+    fn paired_merge_checks_parity_before_loading_and_uses_stable_silu() {
+        let (_, image) = build_w4a16_splitk_merge_f32(2, true);
+        let offset = |ins: Instruction| image.windows(8).position(|w| w == ins.lo.to_le_bytes()).unwrap();
+        let parity = offset(lop3(11, 6, 11, RZ, 0xc0));
+        assert_eq!(offset(isetp_u32(0, Compare::Ne, 11, RZ)), parity + 16);
+        assert_eq!(offset(exit().pred(0, false)), parity + 32);
+        assert!(offset(ldg(16, 32, Width::B64, Scope::Gpu)) > parity + 32);
+
+        for ((_, image), gate, up) in [
+            (build_w4a16_qpn_paired_swiglu_cubin(), 41, 42),
+            (build_w4a16_splitk_merge_f32(2, true), 16, 17),
+        ] {
+            for ins in [
+                lop3(29, gate, 28, RZ, 0x30),
+                mov32i(28, (-0.5 * std::f32::consts::LOG2_E).to_bits()),
+                ffma(28, 29, 29, 28),
+                fmul(gate, gate, 29).pred(0, false),
+                fmul(up, up, 29).pred(0, false),
+            ] {
+                assert!(image.windows(16).any(|w| w == ins.with_stall(8).bytes()));
+            }
+        }
+    }
 }

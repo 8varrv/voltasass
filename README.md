@@ -20,8 +20,8 @@ Wave 29 / High-Level Loops 1–2 measured single-request release inference on a 
 | Qwen3-8B · capital | v1 vpack / FP16 | 5,245.988 / 5,266.596 | 6,412,581,152 | 147.449 | **160.816** | 64/64 |
 | Qwen3.8-27B IQ4_XS · capital | GGUF / FP32 | 17,646 shared | 18,657,050,624 | 50.515 | **52.921** | 32/32 |
 | Same hybrid · GPU explanation | Same load | 17,646 shared | 18,657,050,624 | 50.518 | **52.897** | 48/48 |
-| Qwen4-35B-A3B IQ4_XS · capital | GGUF / FP32 + Host PLE | 45,852 shared | 18,582,994,944 (+11.52 GB host) | 99.933 | **118.851** | 32/32 |
-| Same MoE · GPU explanation | Same load | 45,852 shared | 18,582,994,944 (+11.52 GB host) | 99.798 | **118.856** | 48/48 |
+| Qwen4-35B-A3B IQ4_XS · capital | GGUF / FP32 + Host PLE | 43,563 shared | 18,582,994,944 (+11.52 GB host) | 152.991 | **157.612** | 32/32 |
+| Same MoE · GPU explanation | Same load | 43,563 shared | 18,582,994,944 (+11.52 GB host) | 152.747 | **157.097** | 48/48 |
 
 Rates cover decode after the first token. On the two hybrid prompts, greedy, graph, adaptive and profile each reproduced all 80 archived IDs. The previous Wave 25 graph measurements were 621.485, 157.799 and 52.854 tok/s on the capital prompt for 0.6B, 8B and 27B respectively.
 
@@ -102,6 +102,8 @@ cargo test --release --workspace
 - **Norm and QKV preparation.** A 256-thread Vec4 RMSNorm keeps activations and gamma in registers across the reduction. On the dense D=128 path (both graph and eager), fused QKV preparation replaced four launches with one.
 - **First-page attention and single-copy weights.** For eligible D=128 FP16 single-split graph buckets with at least two query heads per KV head, attention writes output and log-sum-exp directly, eliminating the merge. K32-native `HMMA.884` lets prefill and decode share aligned trunk weights, reclaiming **3,581,411,328 bytes** on 8B (plus shared rotary/scratch buffers reclaiming another ~98 MB). The two-stage GPU argmax uses 128-bit vector loads for the logits scan. [Ops kernels](crates/voltasass-kernels-ops/src)
 - **High-level runtime & loader optimizations.** Pinned same-stream graph input uploads eliminate per-token `cuCtxSynchronize`, GPU `STG.E.128` zero-fill cuts hybrid state reset from 50.03 ms to 0.36 ms (eliminating 156.9 MB HtoD), and `std::thread::scope` parallel repacking cuts uncached 27B GGUF load from 33.0 s to 17.6 s and 0.6B Safetensors load from 3.26 s to 1.44 s.
+- **MoE vs. Dense optimization (Qwen4-35B-A3B, Waves 31–34).** Unlike the 27B dense hybrid (257 large HBM-saturated GEMVs at 241–247 W), Qwen4-35B-A3B activates ~3.09 GB/token across many small matrices and 4-stream Hyper-Connections, making it launch-count and SM-occupancy bound. Vectorizing the 2-stage router (`56.6 → 7.4 µs`), fusing GDN/QSA prep (`130 → 40` launches), fusing `moe_reduce + hc_inject + hc_stream_norm` (`-120` launches), fusing `shared_gate` into the 257th router CTA (`-40` launches), and moving `hc_down` (`260×8192` × 81) from `N8/W4` (33 CTAs) to `N4/W8` (65 CTAs on 80 SMs, `1,119 → 542 µs`) cut per-token launches from 1,156 to 825 and lifted 250 W V100 graph decode from **61.84 → 157.61 tok/s** (**2.55×**, exact 80/80 greedy IDs).
+- **Correctness & SASS hazard hardening.** Audited all 14 crates and fixed Qwen4 whole-piece vocabulary lookup (matching `llama.cpp` prior to BPE merges), metadata-driven `qwen4exp.rope.freq_base`, SM70 read-barrier placement before address overwrite in RoPE/embedding kernels, `splitkv` devpos empty-prefix guard, scheduler incoming-stall/wait-NOP/predicate-to-memory rules, sign-conditioned paired SiLU, `Vpack::from_parts` SHA-256/scale validation, MTP H2D sync, HTTP `Expect: 100-continue`, GGUF extent bounds, and exponent-safe FP64 `l2_rel`.
 
 ### Experiments that missed their target
 

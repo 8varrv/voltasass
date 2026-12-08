@@ -216,12 +216,34 @@ pub fn generate_speculative(
 
 pub fn generate_speculative_with_controller(
     target: &mut QwenModel,
+    draft_model: Option<&mut QwenModel>,
+    prompt: &[usize],
+    max_tokens: usize,
+    method: SpeculativeMethod,
+    sampler: Sampler,
+    controller: Option<&mut AdaptiveDraftController>,
+) -> Result<SpeculativeOutput, Box<dyn Error>> {
+    generate_with_callback(
+        target,
+        draft_model,
+        prompt,
+        max_tokens,
+        method,
+        sampler,
+        controller,
+        |_| Ok(true),
+    )
+}
+
+pub(crate) fn generate_with_callback(
+    target: &mut QwenModel,
     mut draft_model: Option<&mut QwenModel>,
     prompt: &[usize],
     max_tokens: usize,
     method: SpeculativeMethod,
     mut sampler: Sampler,
     mut controller: Option<&mut AdaptiveDraftController>,
+    mut on_token: impl FnMut(usize) -> Result<bool, Box<dyn Error>>,
 ) -> Result<SpeculativeOutput, Box<dyn Error>> {
     sampler.validate()?;
     if prompt.is_empty()
@@ -296,7 +318,22 @@ pub fn generate_speculative_with_controller(
     let mut mtp_prefixes = Vec::new();
     // 2. Speculative decode loop.
     let t_decode = std::time::Instant::now();
-    while out.len() < max_tokens {
+    let mut delivered = 0;
+    'decode: loop {
+        while delivered < out.len() {
+            let id = out[delivered];
+            delivered += 1;
+            if !on_token(id)? {
+                if delivered < out.len() {
+                    out.truncate(delivered);
+                    target.truncate_kv(prompt.len() + delivered - 1)?;
+                }
+                break 'decode;
+            }
+        }
+        if out.len() == max_tokens {
+            break;
+        }
         let remaining = max_tokens - out.len();
         let max_k = (remaining - 1).min(target.config().max_seq_len.saturating_sub(pos + 1));
         let max_k = controller.as_deref().map_or(max_k, |c| max_k.min(c.draft_tokens()));

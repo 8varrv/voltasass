@@ -8,11 +8,10 @@ use std::{
 };
 use voltasass_engine::{
     chat::{self, ChatMessage},
-    generate::TokenBytes,
-    generate_speculative,
+    generate::{generate_ngram_stream, TokenBytes},
     model::ModelType,
     tokenizer::Tokenizer,
-    GenerateParams, Generation, QwenModel, Session, SpeculativeMethod, StopReason,
+    GenerateParams, Generation, QwenModel, Session, StopReason,
 };
 use voltasass_server::json::{parse, quote, quote_into, Json};
 
@@ -280,67 +279,20 @@ pub fn generate(
     let mut spec_stats = None;
     let generated = match backend {
         Backend::Cached(session) => session.stream(ids, &q.policy, &mut emit),
-        Backend::Ngram(model, k) => (|| -> Result<Generation, Box<dyn Error>> {
-            let out = generate_speculative(
-                model,
-                None,
-                ids,
-                q.policy.max_tokens,
-                SpeculativeMethod::Ngram {
-                    min_n: 1,
-                    max_n: 4,
-                    draft_tokens: k,
-                },
-                q.policy.sampler,
-            )?;
-            tok.first.set(Some(start + out.ttft));
-            spec_stats = Some(out.stats);
-            // The engine returns verified IDs in one batch. Apply HTTP stop and EOS
-            // rules to the raw bytes, including stops that cross a token boundary.
-            let mut bytes = Vec::new();
-            let mut tokens = Vec::new();
-            let mut reason = StopReason::MaxTokens;
-            let max_stop = q
-                .policy
-                .stop_sequences
-                .iter()
-                .map(String::len)
-                .max()
-                .unwrap_or(1);
-            for id in out.tokens {
-                if model.config().eos_token_ids.contains(&id) {
-                    reason = StopReason::Eos(id);
-                    break;
-                }
-                tokens.push(id);
-                let from = bytes.len().saturating_sub(max_stop - 1);
-                bytes.extend_from_slice(tok.tokenizer.token_bytes(id)?);
-                if let Some(i) = q
-                    .policy
-                    .stop_sequences
-                    .iter()
-                    .filter_map(|s| {
-                        bytes[from..]
-                            .windows(s.len())
-                            .position(|w| w == s.as_bytes())
-                    })
-                    .min()
-                {
-                    bytes.truncate(from + i);
-                    reason = StopReason::StopSequence;
-                    break;
-                }
-            }
-            if !bytes.is_empty() && !emit(&String::from_utf8_lossy(&bytes)) {
-                reason = StopReason::Cancelled;
-            }
-            Ok(Generation {
-                tokens,
-                reason,
-                reused: 0,
-                prefilled: n,
+        Backend::Ngram(model, k) => {
+            let mut first_visible = None;
+            generate_ngram_stream(model, tok, ids, &q.policy, k, |delta| {
+                first_visible.get_or_insert_with(Instant::now);
+                emit(delta)
             })
-        })(),
+            .map(|(generation, stats)| {
+                if q.stream {
+                    tok.first.set(first_visible);
+                }
+                spec_stats = Some(stats);
+                generation
+            })
+        }
     };
     let end = Instant::now();
     let generated = match generated {

@@ -178,11 +178,11 @@ pub struct Tokenizer<'a> {
 impl Gguf {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let file = File::open(path)?;
-        let remaining = file.metadata()?.len();
+        let file_len = file.metadata()?.len();
         let mut h = Header {
             input: BufReader::new(file),
             big: false,
-            remaining,
+            remaining: file_len,
         };
         if &h.bytes::<4>()? != b"GGUF" {
             return Err(invalid("invalid GGUF magic"));
@@ -264,9 +264,15 @@ impl Gguf {
                 .offset
                 .checked_add(size)
                 .ok_or_else(|| invalid("tensor offset overflow"))?;
-            data_offset
+            let file_end = data_offset
                 .checked_add(end)
                 .ok_or_else(|| invalid("file offset overflow"))?;
+            if file_end > file_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated tensor",
+                ));
+            }
         }
         Ok(Self {
             file: h.input.into_inner(),

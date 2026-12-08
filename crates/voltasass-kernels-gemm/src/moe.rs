@@ -106,13 +106,13 @@ fn dense_instructions(image: &[u8]) -> Vec<Instruction> {
         .collect()
 }
 
-fn indexed(paired: bool) -> Image {
+fn indexed(paired: bool, sub: u32) -> Image {
     let kind = if paired {
         K32Output::Paired
     } else {
         K32Output::Store
     };
-    let (mut m, template) = build_w4a16_qpn_k32_subtile_cubin(4, 2, kind);
+    let (mut m, template) = build_w4a16_qpn_k32_subtile_cubin(4, sub, kind);
     let dense = dense_instructions(&template);
     let mut prefix = Code::default();
     let regs = [2, 4, 6, 19, 20, 24, 21];
@@ -178,20 +178,27 @@ fn indexed(paired: bool) -> Image {
     b.finish(m)
 }
 
+/// N8/W4 indexed K32 with the same arguments and slot strides as the N16
+/// paired SwiGLU or down projection. Launch `[4*ceil(n/32), top_k, 1]`
+/// CTAs, each with 128 threads.
+pub fn build_moe_k32_n8_indexed_cubin(paired: bool) -> Image {
+    indexed(paired, 4)
+}
+
 /// ABI (x*, experts*, mid*, n, k, code_bytes, pk, ids*, stride_bytes: u64).
 /// `n = 2*I`, `k = H`. Launch `[2*ceil(n/32), top_k, 1]`, block `[128,1,1]`.
 /// Pad x through pk. Each output row has `ceil(I/128)*128` FP32 elements,
 /// with zeroed padding, ready for the indexed down projection.
 /// Each expert contains one complete paired G128 K32 payload, including scales.
 pub fn build_moe_k32_paired_swiglu_indexed_cubin() -> Image {
-    indexed(true)
+    indexed(true, 2)
 }
 
 /// ABI (mid*, experts*, partials*, n, k, code_bytes, pk, ids*, stride_bytes: u64).
 /// `n = H`, `k = I`. Launch `[2*ceil(n/32), top_k, 1]`, block `[128,1,1]`.
 /// Each input slot has pk FP32 elements, including padding.
 pub fn build_moe_k32_down_indexed_cubin() -> Image {
-    indexed(false)
+    indexed(false, 2)
 }
 
 /// ABI (partials*, weights*, y*, h: u32, top_k: u32, shared_output*, shared_gate: f32).
@@ -539,24 +546,55 @@ fn router_block_fold(b: &mut Code, threads: u32, maximum: bool, scratch: i32) {
 /// One 128-thread CTA per expert. ABI (x*, router_w*, logits*).
 /// Both inputs are 16-byte aligned, with 2048 FP32 elements per row.
 pub fn build_moe_router_logits_f32_cubin() -> Image {
+    router_logits(false)
+}
+
+/// CTA 256 writes sigmoid(dot(x, shared_w)) into the separate scalar output.
+pub fn build_qwen4_router_shared_gate_cubin() -> Image {
+    router_logits(true)
+}
+
+fn router_logits(shared: bool) -> Image {
+    let mut params = vec![
+        KernelParam::ptr("x"),
+        KernelParam::ptr("router_w"),
+        KernelParam::ptr("logits"),
+    ];
+    if shared {
+        params.extend([KernelParam::ptr("shared_w"), KernelParam::ptr("gate")]);
+    }
     let m = manifest(
-        "moe_router_logits_f32",
-        vec![
-            KernelParam::ptr("x"),
-            KernelParam::ptr("router_w"),
-            KernelParam::ptr("logits"),
-        ],
+        if shared {
+            "qwen4_router_logits_shared_gate"
+        } else {
+            "moe_router_logits_f32"
+        },
+        params,
         128,
         64,
         16,
     );
     let mut b = Code::default();
-    b.params(&m, &[2, 4, 6]);
+    b.params(
+        &m,
+        if shared {
+            &[2, 4, 6, 16, 18]
+        } else {
+            &[2, 4, 6]
+        },
+    );
     b.load(s2r(8, Special::TidX));
     b.load(s2r(9, Special::CtaidX));
     b.op(mov32i(10, 16));
     b.op(mov32i(11, 8192));
     b.wait();
+    if shared {
+        b.op(mov32i(12, 256));
+        b.cmp(3, Compare::Eq, 9, 12);
+        for (dst, src) in [(4, 16), (5, 17), (6, 18), (7, 19), (9, RZ)] {
+            b.op(mov(dst, src).pred(3, false));
+        }
+    }
     b.op(imad_wide(4, 9, 11, 4));
     b.op(imad_wide(4, 8, 10, 4));
     b.op(imad_wide(2, 8, 10, 2));
@@ -608,7 +646,197 @@ pub fn build_moe_router_logits_f32_cubin() -> Image {
     b.op(fadd(16, 16, 17));
     b.op(fadd(18, 18, 19));
     b.op(fadd(16, 16, 18));
+    if shared {
+        let skip = b.0.len();
+        b.op(nop());
+        b.op(mov32i(17, (-std::f32::consts::LOG2_E).to_bits()));
+        b.op(fmul(16, 16, 17));
+        b.read(mufu(16, 16, Mufu::Ex2));
+        b.op(mov32i(17, 1f32.to_bits()));
+        b.op(fadd(16, 16, 17));
+        b.read(mufu(16, 16, Mufu::Rcp));
+        b.0[skip] = bra(16 * (b.0.len() - skip - 1) as i64)
+            .pred(3, true)
+            .with_stall(8);
+    }
     b.op(stg(6, 16, WORD, GPU).pred(0, false));
+    b.op(exit());
+    b.finish(m)
+}
+
+/// HC down for N=256 or 260, K=pk=8192. Launch exactly ceil(N/rows)
+/// CTAs of 256 threads with the seven-argument dense K32 ABI.
+/// Each CTA covers two or four consecutive physical QPN lanes. The other
+/// thread-index bits partition 256 K32 panels across eight warps.
+pub fn build_qwen4_hc_down_multiwarp(rows: u32) -> Image {
+    use crate::sm70_ext::{half_diff_f32, half_to_float, insert_masked, ldg_u16, shuffle_bfly};
+    assert!(matches!(rows, 2 | 4));
+    let m = manifest(
+        "qwen4_k32_hc_down_multiwarp",
+        vec![
+            KernelParam::ptr("x"),
+            KernelParam::ptr("packed"),
+            KernelParam::ptr("y"),
+            KernelParam::u32("n"),
+            KernelParam::u32("k"),
+            KernelParam::u32("code_bytes"),
+            KernelParam::u32("pk"),
+        ],
+        256,
+        96,
+        8 * rows * 4,
+    );
+    let mut b = Code::default();
+    b.params(&m, &[2, 4, 6, 8, 9, 10, 11]);
+    b.read(s2r(0, Special::TidX));
+    b.read(s2r(1, Special::CtaidX));
+    let mask = |b: &mut Code, dst, src, bits| {
+        b.op(mov32i(15, bits));
+        b.op(lop3(dst, src, 15, RZ, 0xc0));
+    };
+    let madd = |b: &mut Code, dst, a, factor, add| {
+        b.op(mov32i(15, factor));
+        b.op(imad(dst, a, 15, add));
+    };
+    let advance = |b: &mut Code, dst, src, idx, bytes| {
+        b.op(mov32i(15, bytes));
+        b.op(imad_wide(dst, idx, 15, src));
+    };
+    mask(&mut b, 12, 0, rows - 1);
+    madd(&mut b, 12, 1, rows, 12); // linear physical lane
+    b.op(shr(13, 12, 5)); // N32 tile
+    mask(&mut b, 12, 12, 31);
+    mask(&mut b, 14, 12, 12);
+    madd(&mut b, 14, 14, 2, RZ);
+    madd(&mut b, 14, 13, 32, 14);
+    b.op(shr(16, 12, 4));
+    madd(&mut b, 14, 16, 4, 14);
+    mask(&mut b, 16, 12, 3);
+    b.op(iadd3(14, 14, 16, RZ)); // logical output row
+    advance(&mut b, 6, 6, 14, 4);
+    b.op(shr(16, 0, rows.trailing_zeros() as u8)); // K32 panel
+    advance(&mut b, 18, 4, 10, 1); // scale plane
+    madd(&mut b, 17, 13, 256, 16);
+    madd(&mut b, 20, 17, 32, 12);
+    advance(&mut b, 4, 4, 20, 16);
+    b.op(shr(17, 17, 2));
+    madd(&mut b, 17, 17, 32, 12);
+    advance(&mut b, 18, 18, 17, 2);
+    advance(&mut b, 2, 2, 16, 128);
+    for (r, value) in [
+        (20, 0x64006400),
+        (21, 0x54005400),
+        (22, 0x6408),
+        (23, 0x5480),
+    ] {
+        b.op(mov32i(r, value));
+    }
+    b.op(mov(24, RZ));
+    let stride = 256 / rows;
+    for pass in 0..rows {
+        // One coalesced 16-byte code load per lane, plus 32 FP32 activations.
+        b.load(ldg_off(
+            28,
+            4,
+            Width::B128,
+            GPU,
+            (pass * stride * 512) as i32,
+        ));
+        for v in 0..8 {
+            b.load(ldg_off(
+                32 + 4 * v,
+                2,
+                Width::B128,
+                GPU,
+                (pass * stride * 128) as i32 + i32::from(v) * 16,
+            ));
+        }
+        b.load(ldg_u16(25, 18));
+        b.wait();
+        b.op(half_to_float(25, 25));
+        for word in 0..4u8 {
+            let src = 28 + word;
+            b.0.push(shr(26, src, 8).with_stall(4));
+            for j in 0..4u8 {
+                b.0.push(
+                    insert_masked(
+                        64 + j,
+                        if j < 2 { src } else { 26 },
+                        [0x000f000f, 0x00f000f0][usize::from(j % 2)],
+                        20 + j % 2,
+                    )
+                    .with_stall(if j == 3 { 4 } else { 1 }),
+                );
+            }
+            for j in 0..8u8 {
+                b.0.push(
+                    half_diff_f32(68 + j, 64 + j % 4, j >= 4, 22 + j % 2).with_stall(if j == 7 {
+                        4
+                    } else {
+                        1
+                    }),
+                );
+            }
+            for j in 0..8u8 {
+                let col = voltasass_pack::qpn::PI[usize::from(j)] as u8;
+                let acc = 76 + j % 4;
+                b.0.push(
+                    ffma(
+                        acc,
+                        68 + j,
+                        32 + 8 * word + col,
+                        if word == 0 && j < 4 { RZ } else { acc },
+                    )
+                    .with_stall(if j == 7 { 5 } else { 2 }),
+                );
+            }
+        }
+        b.op(fadd(76, 76, 77));
+        b.op(fadd(78, 78, 79));
+        b.op(fadd(76, 76, 78));
+        b.op(ffma(24, 76, 25, 24));
+        if pass + 1 < rows {
+            b.op(mov32i(17, stride * 16));
+            advance(&mut b, 18, 18, 17, 1);
+        }
+    }
+    let fold = |b: &mut Code, first: u32| {
+        let mut delta = first;
+        while delta >= rows {
+            b.read(shuffle_bfly(25, 24, delta as u8));
+            b.op(fadd(24, 24, 25));
+            delta /= 2;
+        }
+    };
+    fold(&mut b, 16);
+    mask(&mut b, 12, 0, rows - 1);
+    b.op(shr(13, 0, 5));
+    madd(&mut b, 13, 13, rows, 12);
+    madd(&mut b, 13, 13, 4, RZ);
+    mask(&mut b, 16, 0, 31);
+    b.op(mov32i(15, rows));
+    b.cmp(0, Compare::Lt, 16, 15);
+    b.store(sts(13, 24, WORD, 0).pred(0, false));
+    b.op(bar_sync());
+    mask(&mut b, 13, 0, 8 * rows - 1);
+    madd(&mut b, 13, 13, 4, RZ);
+    b.read(lds(24, 13, WORD, 0));
+    fold(&mut b, 4 * rows);
+    b.op(mov32i(15, rows));
+    b.cmp(0, Compare::Ge, 0, 15);
+    b.op(exit().pred(0, false));
+    b.op(mov32i(15, 0.25f32.to_bits()));
+    b.op(fmul(24, 24, 15));
+    b.op(mov32i(15, 256));
+    b.cmp(0, Compare::Lt, 14, 15);
+    b.op(mov32i(15, (-std::f32::consts::LOG2_E).to_bits()));
+    b.op(fmul(25, 24, 15));
+    b.read(mufu(25, 25, Mufu::Ex2));
+    b.op(mov32i(15, 1f32.to_bits()));
+    b.op(fadd(25, 25, 15));
+    b.read(mufu(25, 25, Mufu::Rcp));
+    b.op(fmul(24, 24, 25).pred(0, false));
+    b.op(stg(6, 24, WORD, GPU));
     b.op(exit());
     b.finish(m)
 }
