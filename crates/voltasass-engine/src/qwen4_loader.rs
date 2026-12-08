@@ -122,6 +122,7 @@ pub struct Qwen4Weights {
     pub ple: HostPle,
     pub global: Weights,
     pub layers: Vec<Weights>,
+    pub mtp: Option<Weights>,
 }
 struct Source {
     ty: u32,
@@ -294,6 +295,14 @@ impl Group<'_> {
 /// Keys are the GGUF suffixes including ".weight". Paired matrices are
 /// indexed by the gate tensor name, with output rows alternating gate and up.
 pub fn load(path: impl AsRef<Path>, ctx: &CudaContext) -> ResultT<Qwen4Weights> {
+    load_with_mtp(path, ctx, false)
+}
+
+pub fn load_with_mtp(
+    path: impl AsRef<Path>,
+    ctx: &CudaContext,
+    mtp: bool,
+) -> ResultT<Qwen4Weights> {
     use Layout::*;
     let mut g = Gguf::open(path)?;
     if g.metadata.get("general.architecture") != Some(&Value::String("qwen4exp".into())) {
@@ -342,7 +351,7 @@ pub fn load(path: impl AsRef<Path>, ctx: &CudaContext) -> ResultT<Qwen4Weights> 
     }
     let global = std::mem::take(&mut group.weights);
     let mut layers = Vec::with_capacity(40);
-    for i in 0..40 {
+    for i in 0..(40 + usize::from(mtp)) {
         group.prefix = format!("blk.{i}.");
         for sub in ["attn", "ffn"] {
             for (op, shape, layout) in [
@@ -369,7 +378,7 @@ pub fn load(path: impl AsRef<Path>, ctx: &CudaContext) -> ResultT<Qwen4Weights> 
         group.weight("ffn_down_shexp.weight", &[512, 2048], K32, None)?;
         group.weight("ffn_gate_inp.weight", &[2048, 256], F32, None)?;
         group.weight("ffn_gate_inp_shexp.weight", &[2048], F32, None)?;
-        let mixer: &[(&str, &[usize], Layout)] = if i % 4 == 3 {
+        let mixer: &[(&str, &[usize], Layout)] = if i % 4 == 3 || i == 40 {
             &[
                 ("attn_q.weight", &[2048, 8192], K32),
                 ("attn_k.weight", &[2048, 512], K32),
@@ -408,12 +417,25 @@ pub fn load(path: impl AsRef<Path>, ctx: &CudaContext) -> ResultT<Qwen4Weights> 
                 group.weight(name, shape, layout, None)?;
             }
         }
+        if i == 40 {
+            for (name, shape, layout) in [
+                ("nextn.enorm.weight", &[2048][..], F32),
+                ("nextn.hnorm.weight", &[8192], F32),
+                ("nextn.eh_proj.weight", &[4096, 2048], K32),
+                ("nextn.hc_head_norm.weight", &[8192], F32),
+                ("nextn.hc_head_down.weight", &[8192, 256], K32),
+                ("nextn.hc_head_up.weight", &[256, 8192], K32),
+            ] {
+                group.weight(name, shape, layout, None)?;
+            }
+        }
         layers.push(std::mem::take(&mut group.weights));
     }
     Ok(Qwen4Weights {
         rope_freq_base,
         ple,
         global,
+        mtp: if mtp { layers.pop() } else { None },
         layers,
     })
 }

@@ -181,6 +181,76 @@ fn compute(b: &mut Code, nacc: u8, panel: u8, bulk: bool) {
     }
 }
 
+// R80..87 accumulate the scaled output. For each K16 panel the warp
+// computes dot(a_hi,q) and dot(a_lo,q) using the same register-resident q.
+// The group scale belongs to the output column, so redistribute it from
+// the lane owning the packed row to the lanes owning accumulator elements.
+fn compute_precise(b: &mut Code, panel: u8) {
+    let (bank, code, a) = panel_regs(1, panel);
+    b.wait(1 << bank);
+    b.setup(imad_wide(118, 116, 34, 48));
+    for h in 0..2 {
+        b.load(
+            ldg_offset(
+                88 + 4 * h,
+                118,
+                Width::B128,
+                256 * u16::from(panel) + 16 * u16::from(h),
+            )
+            .pred(1, false),
+            3,
+        );
+    }
+    b.setup(shr(40, code, 8));
+    b.setup(shr(41, code + 1, 8));
+    for j in 0..8 {
+        let src = if j % 4 < 2 { code + j / 4 } else { 40 + j / 4 };
+        b.issue(lop3(56 + j, src, 2 + j % 2, 4 + j % 2, 0xea));
+    }
+    for j in 0..8 {
+        b.issue(packed(0x8000_0000_0000_7230, 56 + j, 56 + j, 44 + j % 2));
+    }
+    b.sched(half_to_float(108, 42 + bank), 8, 7, 0);
+    b.load(shuffle_bfly(109, 108, 1), 0);
+    b.wait(1);
+    b.setup(mask(110, 15, 1));
+    b.compare(2, Compare::Eq, 110, RZ);
+    for (d, if_even, if_odd) in [(110, 108, 109), (111, 109, 108)] {
+        b.setup(mov(d, if_even));
+        b.setup(mov(d, if_odd).pred(2, true));
+    }
+    b.load(shuffle_bfly(112, 110, 16), 0);
+    b.load(shuffle_bfly(113, 111, 16), 0);
+    b.wait(1);
+    b.setup(mask(114, 15, 16));
+    b.compare(2, Compare::Eq, 114, RZ);
+    for i in 0..2 {
+        b.setup(mov(115, 110 + i));
+        b.setup(mov(110 + i, 112 + i).pred(2, true));
+        b.setup(mov(112 + i, 115).pred(2, true));
+    }
+    b.wait((1 << (4 + bank)) | 8);
+    for (pass, input) in [a, 88].into_iter().enumerate() {
+        for k4 in 0..4 {
+            for step in 0..4 {
+                let d = 96 + step * 2;
+                let add = if pass == 0 && k4 == 0 { RZ } else { d };
+                b.sched(
+                    hmma884(step, d, input + 2 * k4, 56 + 2 * k4, add),
+                    2,
+                    if step == 3 { 3 } else { 7 },
+                    0,
+                );
+            }
+            b.wait(8);
+        }
+    }
+    for i in 0..8 {
+        let scale = 110 + (i & 1) + ((i & 4) >> 1);
+        b.setup(ffma(80 + i, 96 + i, scale, 80 + i));
+    }
+}
+
 fn bulk_warps(nacc: u8) -> u16 {
     if nacc == 1 {
         16
@@ -205,10 +275,22 @@ pub(crate) fn select_hmma(m: usize, n: usize, pk: usize) -> (u8, bool) {
 // general image splits G128 across eight warps, handles arbitrary N
 // and branches around the second load if only a single G128 remains.
 pub(crate) fn build_hmma(nacc: u8, bulk: bool, k32: bool) -> (KernelManifest, Vec<u8>) {
+    build_hmma_mode(nacc, bulk, k32, false)
+}
+
+// Same K32 payload and tiling. Read two binary16 activation planes and apply
+// the FP16 group scale after the integer-code dot in FP32.
+pub(crate) fn build_precise_k32() -> (KernelManifest, Vec<u8>) {
+    build_hmma_mode(1, false, true, true)
+}
+
+fn build_hmma_mode(nacc: u8, bulk: bool, k32: bool, precise: bool) -> (KernelManifest, Vec<u8>) {
     assert!(matches!(nacc, 1 | 2 | 4));
     let warps = if bulk { bulk_warps(nacc) } else { 8 };
     let m = KernelManifest {
-        name: if k32 {
+        name: if precise {
+            "w4a16_qpn_k32_hmma_compensated"
+        } else if k32 {
             "w4a16_qpn_k32_hmma_gemm"
         } else {
             "w4a16_qpn_hmma_gemm"
@@ -223,7 +305,9 @@ pub(crate) fn build_hmma(nacc: u8, bulk: bool, k32: bool) -> (KernelManifest, Ve
             KernelParam::u32("pk"),
             KernelParam::u32("code_bytes"),
         ],
-        reg_count: if nacc == 1 && bulk {
+        reg_count: if precise {
+            122
+        } else if nacc == 1 && bulk {
             114
         } else {
             u32::from(acc(nacc, nacc - 1)) + 10
@@ -316,6 +400,11 @@ pub(crate) fn build_hmma(nacc: u8, bulk: bool, k32: bool) -> (KernelManifest, Ve
         b.issue(mov32i(r, v));
     }
     b.setup(mov32i(20, 0)); // shared G128 start k, independent of warp
+    if precise {
+        // Byte displacement from an activation head to its binary16 residual.
+        b.setup(imad(116, 8, 10, RZ));
+        b.setup(mad(116, 116, 2, RZ));
+    }
     let top = b.pos();
     b.setup(imad_wide(30, 20, 47, 24));
     b.setup(shr(18, 20, 1));
@@ -333,7 +422,11 @@ pub(crate) fn build_hmma(nacc: u8, bulk: bool, k32: bool) -> (KernelManifest, Ve
         if p + 1 < unroll {
             fetch(&mut b, nacc, p + 1, bulk, k32);
         }
-        compute(&mut b, nacc, p, bulk);
+        if precise {
+            compute_precise(&mut b, p);
+        } else {
+            compute(&mut b, nacc, p, bulk);
+        }
     }
     let stride = if bulk {
         128 * i32::from(warps)
@@ -351,7 +444,11 @@ pub(crate) fn build_hmma(nacc: u8, bulk: bool, k32: bool) -> (KernelManifest, Ve
     if let Some(peel) = peel {
         let skip = b.placeholder();
         b.patch(peel, b.pos(), 0);
-        compute(&mut b, nacc, 0, false);
+        if precise {
+            compute_precise(&mut b, 0);
+        } else {
+            compute(&mut b, nacc, 0, false);
+        }
         b.patch(skip, b.pos(), 7);
     }
     if nacc == 1 && bulk {

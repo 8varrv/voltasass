@@ -225,6 +225,14 @@ fn block_sum(c: &mut Code, warps: u32) {
     reduce_lanes(c, warps);
 }
 
+pub(crate) fn mtp_hidden_norm() -> Kernel {
+    norm("mtp_hidden_norm", 8192, 1, 8192, 8192, false, false)
+}
+
+pub(crate) fn mtp_embed_norm() -> Kernel {
+    norm("mtp_embed_norm", 2048, 1, 2048, 2048, false, false)
+}
+
 pub fn hc_stream_norm_4x2048() -> Kernel {
     kernel_with_shared(
         "hc_stream_norm_4x2048",
@@ -1484,7 +1492,19 @@ mod tests {
             .join(std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "../../target".into()));
         let path = dir.join(format!("qwen4-{}.cubin", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let (manifest, cubin) =
+            voltasass_kernels_gemm::build_w4a16_qpn_k32_hmma_compensated_cubin();
         for k in [
+            Kernel {
+                manifest,
+                cubin,
+                blocks: 1,
+                threads: 256,
+            },
+            qsa_prep(256),
+            embed_k16(),
+            mtp_hidden_norm(),
+            mtp_embed_norm(),
             hc_stream_norm_4x2048(),
             dot_rows(64, false),
             dot_rows(1, true),
@@ -1513,7 +1533,19 @@ mod tests {
                 .output()
                 .unwrap();
             let asm = String::from_utf8_lossy(&output.stdout);
+            let instruction = match k.manifest.name.as_str() {
+                "mtp_hidden_norm" | "mtp_embed_norm" | "qwen4_qsa_prep" => Some("MUFU.RSQ"),
+                "w4a16_qpn_k32_hmma_compensated" => Some("HMMA.884.F32"),
+                _ => None,
+            };
+            if let Some(op) = instruction {
+                let line = asm.lines().find(|line| line.contains(op)).expect(op);
+                eprintln!("SM70 {} {}", k.manifest.name, line.trim());
+            }
             match k.manifest.name.as_str() {
+                "w4a16_qpn_k32_hmma_compensated" => {
+                    assert!(asm.contains("HMMA.884.F32") && asm.contains("sm_70"));
+                }
                 "hc_stream_norm_4x2048" | "qwen4_gdn_recurrence" => {
                     assert!(asm.contains("LDG.E.128") && asm.contains("STG.E.128"));
                 }

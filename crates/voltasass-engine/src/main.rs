@@ -148,9 +148,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     if let Some(path) = gguf {
         if model_dir.is_some() || sampler.temperature != 0.
             || options.kv_format != KvFormat::Fp32 || draft_model_dir.is_some()
-            || draft_vpack_dir.is_some() || !matches!(spec_method, SpeculativeMethod::None | SpeculativeMethod::Ngram { .. })
+            || draft_vpack_dir.is_some() || !matches!(spec_method, SpeculativeMethod::None | SpeculativeMethod::Ngram { .. } | SpeculativeMethod::Mtp { .. })
         {
-            return Err("--gguf supports FP32 KV and greedy or n-gram decoding".into());
+            return Err("--gguf requires FP32 KV and greedy sampling with a supported speculative strategy".into());
         }
         if prompt.is_empty() || count == 0 {
             return Err("expected a nonempty prompt and positive token count".into());
@@ -163,19 +163,18 @@ fn main() -> Result<(), Box<dyn Error>> {
             .ok_or("hybrid request exceeds token capacity or has an empty tokenized prompt")?;
         match metadata.metadata.get("general.architecture") {
             Some(voltasass_gguf::reader::Value::String(arch)) if arch == "qwen4exp" => {
-                if !matches!(spec_method, SpeculativeMethod::None)
-                    || save_cache.is_some()
+                if adaptive || save_cache.is_some()
                     || load_cache.is_some()
                 {
-                    return Err("qwen4exp supports greedy GGUF decoding".into());
+                    return Err("qwen4exp supports fixed-depth decoding directly from GGUF".into());
                 }
                 drop(metadata);
-                let mut model = qwen4::Qwen4Model::load(
-                    &path, driver.retain_primary(dev.ordinal)?, capacity,
+                let mut model = qwen4::Qwen4Model::load_with_mtp(
+                    &path, driver.retain_primary(dev.ordinal)?, capacity, matches!(spec_method, SpeculativeMethod::Mtp {..}),
                 )?;
                 model.set_graph(options.graph);
                 let load = start.elapsed();
-                let run = model.generate(&ids, count)?;
+                let run = model.generate_with_spec(&ids, count, spec_method)?;
                 println!("{prompt}{}", model.tokenizer.decode(&run.tokens)?);
                 if print_ids {
                     println!("ids={:?}", run.tokens);
@@ -185,12 +184,18 @@ fn main() -> Result<(), Box<dyn Error>> {
                     load.as_secs_f64(), model.resident_bytes, model.host_ple_bytes,
                     run.ttft.as_secs_f64() * 1000., rate.map_or_else(|| "n/a".into(), |v| format!("{v:.3}")),
                     run.graph_launches);
+                if !matches!(spec_method, SpeculativeMethod::None) {
+                    println!("proposed={} accepted={} verify_steps={} verify_ms={:.3} draft_ms={:.3} workspace_bytes={}",
+                        run.proposed, run.accepted, run.steps, run.verify.as_secs_f64()*1000.,
+                        run.draft.as_secs_f64()*1000., run.workspace_bytes);
+                }
                 return Ok(());
             }
             Some(voltasass_gguf::reader::Value::String(arch)) if arch == "qwen35" => {}
             other => return Err(format!("unsupported GGUF architecture {other:?}").into()),
         }
         drop(metadata);
+        if matches!(spec_method, SpeculativeMethod::Mtp { .. }) { return Err("qwen35 GGUF has no MTP support".into()); }
         let mut model = hybrid::HybridModel::load_cached(
             &path, driver.retain_primary(dev.ordinal)?, capacity,
             save_cache.as_deref(), load_cache.as_deref(),

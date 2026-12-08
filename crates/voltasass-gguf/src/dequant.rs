@@ -10,6 +10,7 @@ pub fn type_name(ty: u32) -> &'static str {
     match ty {
         0 => "F32",
         1 => "F16",
+        2 => "Q4_0",
         8 => "Q8_0",
         12 => "Q4_K",
         13 => "Q5_K",
@@ -29,7 +30,7 @@ pub(crate) fn layout(ty: u32) -> io::Result<(usize, usize)> {
         12 => (256, 144),
         13 => (256, 176),
         14 => (256, 210),
-        20 => (32, 18),
+        2 | 20 => (32, 18),
         23 => (256, 136),
         _ => {
             return Err(io::Error::new(
@@ -81,6 +82,13 @@ pub fn dequantize_into(ty: u32, bytes: &[u8], out: &mut [f32]) -> io::Result<()>
                 let d = half(block, 0);
                 for (v, &q) in y.iter_mut().zip(&block[2..]) {
                     *v = d * f32::from(q as i8)
+                }
+            }
+            2 => {
+                let d = half(block, 0);
+                for (i, &q) in block[2..].iter().enumerate() {
+                    y[i] = d * (f32::from(q & 15) - 8.);
+                    y[i + 16] = d * (f32::from(q >> 4) - 8.);
                 }
             }
             20 => nonlinear(&block[2..], half(block, 0), y),

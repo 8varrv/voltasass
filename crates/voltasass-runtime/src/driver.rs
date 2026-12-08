@@ -169,7 +169,7 @@ symbols! {
     cuCtxSetCurrent(H); cuCtxPushCurrent_v2(H); cuCtxPopCurrent_v2(*mut H); cuCtxGetCurrent(*mut H); cuCtxGetDevice(*mut i32); cuCtxSynchronize();
     cuMemAlloc_v2(*mut u64,usize); cuMemFree_v2(u64); cuMemcpyHtoD_v2(u64,*const c_void,usize); cuMemcpyDtoH_v2(H,u64,usize);
     cuMemAllocHost_v2(*mut H,usize); cuMemFreeHost(H);
-    cuMemcpyHtoDAsync_v2(u64,*const c_void,usize,H); cuMemcpyDtoHAsync_v2(H,u64,usize,H); cuMemGetInfo_v2(*mut usize,*mut usize);
+    cuMemcpyDtoDAsync_v2(u64,u64,usize,H); cuMemcpyHtoDAsync_v2(u64,*const c_void,usize,H); cuMemcpyDtoHAsync_v2(H,u64,usize,H); cuMemGetInfo_v2(*mut usize,*mut usize);
     cuModuleLoad(*mut H,*const c_char); cuModuleLoadData(*mut H,*const c_void); cuModuleLoadDataEx(*mut H,*const c_void,u32,*mut i32,*mut H); cuModuleUnload(H); cuModuleGetFunction(*mut H,H,*const c_char);
     cuFuncGetAttribute(*mut i32,i32,H); cuFuncSetAttribute(H,i32,i32); cuLaunchKernel(H,u32,u32,u32,u32,u32,u32,u32,H,*mut H,*mut H);
     cuStreamCreate(*mut H,u32); cuStreamDestroy_v2(H); cuStreamSynchronize(H);
@@ -507,6 +507,16 @@ pub struct DeviceBuffer {
     bytes: usize,
 }
 impl DeviceBuffer {
+    /// Queue a whole-buffer device copy on the specified stream.
+    pub fn copy_on(&self, dst: &Self, stream: &CudaStream) -> R<()> {
+        if self.bytes != dst.bytes || self.ctx.as_raw() != dst.ctx.as_raw()
+            || self.ctx.as_raw() != stream.ctx.as_raw() {
+            return Err(RuntimeError::InvalidArg("device copy size or context mismatch"));
+        }
+        let _guard = self.ctx.enter()?;
+        call!(self.ctx.0.api, cuMemcpyDtoDAsync_v2(dst.ptr, self.ptr, self.bytes, stream.raw))
+    }
+
     pub fn device_ptr(&self) -> u64 {
         self.ptr
     }

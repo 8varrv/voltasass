@@ -19,6 +19,12 @@ pub fn build_w4a16_qpn_k32_hmma_cubin() -> (KernelManifest, Vec<u8>) {
     kernel::build_hmma(1, false, true)
 }
 
+/// K32 single-read variant for recurrent verification. A contains two
+/// contiguous [M,K] FP16 planes (rounded input and rounded residual).
+pub fn build_w4a16_qpn_k32_hmma_compensated_cubin() -> (KernelManifest, Vec<u8>) {
+    kernel::hmma::build_precise_k32()
+}
+
 /// Run batched HMMA directly on plain or paired K32 weights and return
 /// row-major outputs and the median kernel time in microseconds.
 pub fn run_w4a16_qpn_k32_hmma_gemm(

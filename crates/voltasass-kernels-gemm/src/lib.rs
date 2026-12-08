@@ -4,7 +4,8 @@ mod kernel;
 mod moe;
 pub use moe::*;
 pub use batched::{
-    build_w4a16_qpn_k32_hmma_cubin, run_w4a16_qpn_hmma_gemm,
+    build_w4a16_qpn_k32_hmma_compensated_cubin, build_w4a16_qpn_k32_hmma_cubin,
+    run_w4a16_qpn_hmma_gemm,
     run_w4a16_qpn_hmma_small_m, run_w4a16_qpn_k32_hmma_gemm,
 };
 use kernel::Epilogue;
