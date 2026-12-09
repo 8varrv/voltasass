@@ -620,8 +620,11 @@ pub fn run_server() -> Result<(), Box<dyn Error>> {
             let ctx = driver.retain_primary(device.ordinal)?;
             let backend = match gguf_kind {
                 scheduler::GgufBackendKind::Hybrid => {
-                    if matches!(cfg.spec_type, SpecType::Mtp) {
-                        return Err("--spec-type mtp is only supported with Qwen4 GGUF models".into());
+                    if !matches!(cfg.spec_type, SpecType::None) {
+                        return Err(
+                            "Hybrid GGUF server streaming currently supports only --spec-type none"
+                                .into(),
+                        );
                     }
                     let mut model = HybridModel::load_cached(
                         path,

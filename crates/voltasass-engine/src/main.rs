@@ -90,6 +90,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut ngram_min = 2usize;
     let mut ngram_max = 5usize;
     let (mut draft_model_dir, mut draft_vpack_dir) = (None, None);
+    let mut dflash2_dir: Option<std::path::PathBuf> = None;
+    let mut dflash2_no_selector = false;
     let (mut mmproj_path, mut image_path) = (None, None);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -123,6 +125,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--ngram-max"=>ngram_max=args.next().ok_or("missing ngram max")?.parse()?,
             "--draft-model"=>draft_model_dir=Some(std::path::PathBuf::from(args.next().ok_or("missing draft model directory")?)),
             "--draft-vpack"=>draft_vpack_dir=Some(std::path::PathBuf::from(args.next().ok_or("missing draft vpack directory")?)),
+            "--dflash2"=>dflash2_dir=Some(std::path::PathBuf::from(args.next().ok_or("missing DFlash 2 directory")?)),
+            "--dflash2-no-selector"=>dflash2_no_selector=true,
             "--layers" => {
                 layers = args.next().ok_or("missing number of layers")?.parse()?;
                 if layers == 0 {
@@ -130,7 +134,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
             }
             "--write-results" => save = true,
-            _ => return Err("usage: voltasass-engine (--gguf FILE [--save-vpack DIR | --load-vpack DIR] | --model DIR [--save-vpack DIR] [--mmproj FILE --image FILE] | --load-vpack DIR [--mmproj FILE --image FILE]) [--prompt TEXT] [--max-tokens N] [--kv-format auto|fp32|fp16|int8|q4] [--graph] [--temperature T] [--top-k K] [--top-p P] [--seed U64] [--spec-type none|ngram|draft|mtp|suffix|lookahead] [--spec-draft-tokens K] [--spec-adaptive] [--print-token-ids] [--ngram-min N] [--ngram-max N] [--draft-model DIR | --draft-vpack DIR] | [--layers N] [--write-results]".into()),
+            _ => return Err("usage: voltasass-engine (--gguf FILE [--save-vpack DIR | --load-vpack DIR] | --model DIR [--save-vpack DIR] [--mmproj FILE --image FILE] | --load-vpack DIR [--mmproj FILE --image FILE]) [--prompt TEXT] [--max-tokens N] [--kv-format auto|fp32|fp16|int8|q4] [--graph] [--temperature T] [--top-k K] [--top-p P] [--seed U64] [--spec-type none|ngram|draft|mtp|suffix|lookahead|dflash2] [--spec-draft-tokens K] [--spec-adaptive] [--print-token-ids] [--ngram-min N] [--ngram-max N] [--draft-model DIR | --draft-vpack DIR | --dflash2 DIR [--dflash2-no-selector]] | [--layers N] [--write-results]".into()),
         }
     }
     if image_path.is_some() && mmproj_path.is_none() {
@@ -146,12 +150,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("--mmproj/--image requires --model DIR or --load-vpack DIR".into());
     }
     let spec_draft_tokens = spec_draft_tokens_opt.unwrap_or(4);
+    if dflash2_dir.is_some() && spec_type == "none" { spec_type = "dflash2".into(); }
     if adaptive && spec_type == "none" { spec_type = "ngram".into(); }
     if adaptive && spec_draft_tokens == 0 { return Err("adaptive draft maximum must be positive".into()); }
     enum CliSpecMode {
         Standard(SpeculativeMethod),
         Suffix,
         Lookahead,
+        DFlash2,
     }
     let spec_mode = match spec_type.as_str() {
         "none" => CliSpecMode::Standard(SpeculativeMethod::None),
@@ -168,8 +174,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         }),
         "suffix" => CliSpecMode::Suffix,
         "lookahead" => CliSpecMode::Lookahead,
-        _ => return Err("expected --spec-type none|ngram|draft|mtp|suffix|lookahead".into()),
+        "dflash2" => CliSpecMode::DFlash2,
+        _ => return Err("expected --spec-type none|ngram|draft|mtp|suffix|lookahead|dflash2".into()),
     };
+    if matches!(spec_mode, CliSpecMode::DFlash2) && dflash2_dir.is_none() {
+        return Err("--spec-type dflash2 requires --dflash2 DIR".into());
+    }
     if draft_model_dir.is_some() && draft_vpack_dir.is_some() {
         return Err("use either --draft-model DIR or --draft-vpack DIR, not both".into());
     }
@@ -177,10 +187,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let dev = driver.find_sm70_device()?;
     sampler.validate()?;
     if let Some(path) = gguf {
+        let is_dflash2 = matches!(spec_mode, CliSpecMode::DFlash2);
         let spec_method = match spec_mode {
             CliSpecMode::Standard(m) => m,
+            CliSpecMode::DFlash2 => SpeculativeMethod::None,
             CliSpecMode::Suffix | CliSpecMode::Lookahead => {
-                return Err("--gguf does not yet support --spec-type suffix|lookahead (HybridModel/Qwen4Model do not implement SpeculativeTarget; use none, ngram, or mtp)".into());
+                return Err("--gguf does not yet support --spec-type suffix|lookahead (HybridModel/Qwen4Model do not implement SpeculativeTarget; use none, ngram, mtp, or dflash2)".into());
             }
         };
         if model_dir.is_some() || sampler.temperature != 0.
@@ -206,10 +218,43 @@ fn main() -> Result<(), Box<dyn Error>> {
                     return Err("qwen4exp supports fixed-depth decoding directly from GGUF".into());
                 }
                 drop(metadata);
+                let ctx = driver.retain_primary(dev.ordinal)?;
                 let mut model = qwen4::Qwen4Model::load_with_mtp(
-                    &path, driver.retain_primary(dev.ordinal)?, capacity, matches!(spec_method, SpeculativeMethod::Mtp {..}),
+                    &path, ctx.clone(), capacity, matches!(spec_method, SpeculativeMethod::Mtp {..}),
                 )?;
                 model.set_graph(options.graph);
+                if is_dflash2 {
+                    let ddir = dflash2_dir.as_deref().ok_or("--spec-type dflash2 requires --dflash2 DIR")?;
+                    let mut dflash = spec_arch::dflash2::DFlash2DraftModel::load(ddir, ctx)?;
+                    let load = start.elapsed();
+                    let run = model.generate_with_dflash2(
+                        &mut dflash,
+                        &ids,
+                        count,
+                        spec_draft_tokens,
+                        !dflash2_no_selector,
+                        false,
+                    )?;
+                    println!("{prompt}{}", model.tokenizer.decode(&run.tokens)?);
+                    if print_ids {
+                        println!("ids={:?}", run.tokens);
+                    }
+                    let rate = (count > 1).then(|| (count - 1) as f64 / run.decode.as_secs_f64());
+                    println!(
+                        "load_s={:.3} resident_bytes={} dflash_bytes={} host_ple_bytes={} ttft_ms={:.3} decode_tok_s={} proposed={} accepted={} verify_steps={} rollbacks={}",
+                        load.as_secs_f64(),
+                        model.resident_bytes,
+                        dflash.resident_bytes(),
+                        model.host_ple_bytes,
+                        run.ttft.as_secs_f64() * 1000.,
+                        rate.map_or_else(|| "n/a".into(), |v| format!("{v:.3}")),
+                        run.proposed,
+                        run.accepted,
+                        run.verify_steps,
+                        run.rollbacks
+                    );
+                    return Ok(());
+                }
                 let load = start.elapsed();
                 let run = model.generate_with_spec(&ids, count, spec_method)?;
                 println!("{prompt}{}", model.tokenizer.decode(&run.tokens)?);
@@ -233,11 +278,36 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         drop(metadata);
         if matches!(spec_method, SpeculativeMethod::Mtp { .. }) { return Err("qwen35 GGUF has no MTP support".into()); }
+        let ctx = driver.retain_primary(dev.ordinal)?;
         let mut model = hybrid::HybridModel::load_cached(
-            &path, driver.retain_primary(dev.ordinal)?, capacity,
+            &path, ctx.clone(), capacity,
             save_cache.as_deref(), load_cache.as_deref(),
         )?;
         model.set_graph(options.graph);
+        if is_dflash2 {
+            let ddir = dflash2_dir.as_deref().ok_or("--spec-type dflash2 requires --dflash2 DIR")?;
+            let mut dflash = spec_arch::dflash2::DFlash2DraftModel::load(ddir, ctx)?;
+            let load = start.elapsed();
+            let r = model.generate_with_dflash2(&mut dflash, &ids, count, !dflash2_no_selector, false)?;
+            println!("{prompt}{}", model.tokenizer.decode(&r.tokens)?);
+            if print_ids {
+                println!("ids={:?}", r.tokens);
+            }
+            let rate = (count > 1).then(|| (count - 1) as f64 / r.decode.as_secs_f64());
+            println!(
+                "load_s={:.3} resident_bytes={} dflash_bytes={} ttft_ms={:.2} decode_tok_s={} proposed={} accepted={} verify_steps={} rollbacks={}",
+                load.as_secs_f64(),
+                model.resident_bytes,
+                dflash.resident_bytes(),
+                r.ttft.as_secs_f64() * 1000.,
+                rate.map_or_else(|| "n/a".into(), |v| format!("{v:.3}")),
+                r.proposed,
+                r.accepted,
+                r.verify_steps,
+                r.rollbacks
+            );
+            return Ok(());
+        }
         let load = start.elapsed();
         let r = model.generate(&ids, count, spec_method, adaptive, false)?;
         println!("{prompt}{}", model.tokenizer.decode(&r.tokens)?);
@@ -421,6 +491,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                     &cfg,
                     sampler,
                 )?)
+            }
+            CliSpecMode::DFlash2 => {
+                return Err("--spec-type dflash2 is currently supported only with --gguf (Qwen3.5 Hybrid / Qwen4)".into());
             }
             CliSpecMode::Lookahead => {
                 let mut cfg = spec_arch::suffix::LookaheadConfig::default();
