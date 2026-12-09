@@ -1498,27 +1498,47 @@ fn stream_qwen4(
     spec_method: SpeculativeMethod,
     emit: &mut impl FnMut(GenerationEvent<'_>) -> bool,
 ) -> Result<(Generation, Option<SpeculativeStats>), Box<dyn Error>> {
-    let run = model.generate_with_spec(ids, params.max_tokens, spec_method)?;
-    let mut tokens = Vec::with_capacity(run.tokens.len());
+    if params.max_tokens == 0 {
+        return Ok((
+            Generation {
+                tokens: Vec::new(),
+                reason: StopReason::MaxTokens,
+                reused: 0,
+                prefilled: 0,
+            },
+            None,
+        ));
+    }
+    let mut tokens = Vec::with_capacity(params.max_tokens);
     let mut pending = Vec::new();
     let mut reason = StopReason::MaxTokens;
-    for &id in &run.tokens {
+    let mut decode_err: Option<Box<dyn Error>> = None;
+    let run = model.generate_with_spec_callback(ids, params.max_tokens, spec_method, |id| {
         if GGUF_EOS_TOKEN_IDS.contains(&id) || params.eos_token_ids.contains(&id) {
             reason = StopReason::Eos(id);
-            break;
+            return false;
         }
         tokens.push(id);
-        pending.extend_from_slice(tok.token_bytes(id)?);
+        let bytes = match tok.token_bytes(id) {
+            Ok(b) => b,
+            Err(e) => {
+                decode_err = Some(e);
+                return false;
+            }
+        };
+        pending.extend_from_slice(bytes);
         if let Some(hit) = first_stop_pos(&pending, &params.stop_sequences) {
-            if hit > 0 && !emit(GenerationEvent::Content(&String::from_utf8_lossy(
-                &pending[..hit],
-            ))) {
+            if hit > 0
+                && !emit(GenerationEvent::Content(&String::from_utf8_lossy(
+                    &pending[..hit],
+                )))
+            {
                 reason = StopReason::Cancelled;
             } else {
                 reason = StopReason::StopSequence;
             }
             pending.clear();
-            break;
+            return false;
         }
         let hold = params
             .stop_sequences
@@ -1547,10 +1567,14 @@ fn stream_qwen4(
                 &pending[..end],
             ))) {
                 reason = StopReason::Cancelled;
-                break;
+                return false;
             }
             pending.drain(..end);
         }
+        true
+    })?;
+    if let Some(err) = decode_err {
+        return Err(err);
     }
     if matches!(reason, StopReason::Eos(_) | StopReason::MaxTokens) && !pending.is_empty() {
         if !emit(GenerationEvent::Content(&String::from_utf8_lossy(&pending))) {
@@ -1874,12 +1898,23 @@ fn generate_reply_inner(
             &mut emit_event,
         ),
         Backend::Qwen4(model, spec_method) => {
-            stream_qwen4(model, tok, ids, &q.policy, spec_method, &mut emit_event).map(
-                |(generation, stats)| {
-                    spec_stats = stats;
-                    generation
-                },
-            )
+            let options =
+                Completion::generation_options(&mut q.advanced, q.logprobs, q.constraint.as_ref());
+            let use_spec = spec_method != SpeculativeMethod::None
+                && q.policy.sampler.temperature == 0.0
+                && q.policy.repetition_penalty == 1.0
+                && options.advanced.is_none()
+                && options.constraint.is_none();
+            if use_spec {
+                stream_qwen4(model, tok, ids, &q.policy, spec_method, &mut emit_event).map(
+                    |(generation, stats)| {
+                        spec_stats = stats;
+                        generation
+                    },
+                )
+            } else {
+                model.generate_stream(tok, ids, &q.policy, options, &mut emit_event)
+            }
         }
     };
     if generated

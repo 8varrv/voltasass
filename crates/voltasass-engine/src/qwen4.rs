@@ -2014,7 +2014,19 @@ impl Qwen4Model {
         count: usize,
         method: SpeculativeMethod,
     ) -> ResultT<Qwen4Run> {
-        self.generate_internal(prompt, count, method, None)
+        self.generate_internal(prompt, count, method, None, &mut |_| true)
+    }
+    /// Run greedy or speculative (`Ngram` / `Mtp`) generation, invoking `on_token`
+    /// as each verified token is committed. Returning `false` from `on_token`
+    /// stops generation immediately after the current step settles.
+    pub fn generate_with_spec_callback(
+        &mut self,
+        prompt: &[usize],
+        count: usize,
+        method: SpeculativeMethod,
+        mut on_token: impl FnMut(usize) -> bool,
+    ) -> ResultT<Qwen4Run> {
+        self.generate_internal(prompt, count, method, None, &mut on_token)
     }
     /// Dynamic `k in {0, 1, 2}` MTP gating: starts at `k = 1`, promotes to `k = 2`
     /// only under sustained high acceptance, and immediately falls back to `k = 0`
@@ -2033,6 +2045,7 @@ impl Qwen4Model {
                 draft_tokens: clamped,
             },
             Some(clamped),
+            &mut |_| true,
         )
     }
     fn generate_internal(
@@ -2041,6 +2054,7 @@ impl Qwen4Model {
         count: usize,
         method: SpeculativeMethod,
         adaptive_max_k: Option<usize>,
+        on_token: &mut dyn FnMut(usize) -> bool,
     ) -> ResultT<Qwen4Run> {
         let k = match method {
             SpeculativeMethod::None => 0,
@@ -2118,47 +2132,60 @@ impl Qwen4Model {
             prompt.len() + count - 1
         };
         let use_chunked = self.chunked_gdn && prompt.len() >= GDN_CHUNK_SIZE && draft.is_none();
+        let mut stopped = false;
         let serial_start = if use_chunked {
             self.prefill_chunked_prompt(prompt, &mut history, &mut run)?;
-            run.tokens.push(self.winner(&self.s)?);
+            let tok = self.winner(&self.s)?;
+            run.tokens.push(tok);
             first = Instant::now();
             run.ttft = first - start;
+            if !on_token(tok) {
+                stopped = true;
+            }
             prompt.len()
         } else {
             0
         };
-        for pos in serial_start..serial_inputs {
-            let token = prompt
-                .get(pos)
-                .copied()
-                .unwrap_or_else(|| *run.tokens.last().unwrap()) as u32;
-            let lexical = self.lexical(&mut history, token, &mut run);
-            let step = self.step(token as usize, pos);
-            // The previous iteration completed its transfer before these staging buffers are reused.
-            self.e.stream.synchronize()?;
-            if let Some(d) = draft.as_mut() {
-                let d_staging = &mut batch.as_mut().unwrap().host_step;
-                unsafe {
-                    d_staging.enqueue(&step, &d.step, &self.e.stream)?;
+        if !stopped {
+            for pos in serial_start..serial_inputs {
+                let token = prompt
+                    .get(pos)
+                    .copied()
+                    .unwrap_or_else(|| *run.tokens.last().unwrap()) as u32;
+                let lexical = self.lexical(&mut history, token, &mut run);
+                let step = self.step(token as usize, pos);
+                // The previous iteration completed its transfer before these staging buffers are reused.
+                self.e.stream.synchronize()?;
+                if let Some(d) = draft.as_mut() {
+                    let d_staging = &mut batch.as_mut().unwrap().host_step;
+                    unsafe {
+                        d_staging.enqueue(&step, &d.step, &self.e.stream)?;
+                    }
+                    self.mtp(d, self.s.streams.device_ptr(), false)?;
                 }
-                self.mtp(d, self.s.streams.device_ptr(), false)?;
-            }
-            unsafe {
-                self.host_e.enqueue(&lexical, &self.s.ple, &self.e.stream)?;
-                self.host_step
-                    .enqueue(&step, &self.s.step, &self.e.stream)?;
-            }
-            let head = pos + 1 >= prompt.len();
-            self.target_step(head, &mut run)?;
-            if head {
-                run.tokens.push(self.winner(&self.s)?);
-                if run.tokens.len() == 1 {
-                    first = Instant::now();
-                    run.ttft = first - start;
+                unsafe {
+                    self.host_e.enqueue(&lexical, &self.s.ple, &self.e.stream)?;
+                    self.host_step
+                        .enqueue(&step, &self.s.step, &self.e.stream)?;
+                }
+                let head = pos + 1 >= prompt.len();
+                self.target_step(head, &mut run)?;
+                if head {
+                    let tok = self.winner(&self.s)?;
+                    run.tokens.push(tok);
+                    if run.tokens.len() == 1 {
+                        first = Instant::now();
+                        run.ttft = first - start;
+                    }
+                    if !on_token(tok) {
+                        stopped = true;
+                        break;
+                    }
                 }
             }
         }
-        if let Some(b) = batch.as_mut() {
+        if !stopped {
+            if let Some(b) = batch.as_mut() {
             let mut ids = prompt.to_vec();
             ids.push(run.tokens[0]);
             let mut histories = Vec::with_capacity(k + 1);
@@ -2242,6 +2269,9 @@ impl Qwen4Model {
                     let token = self.winner(&self.s)?;
                     ids.push(token);
                     run.tokens.push(token);
+                    if !on_token(token) {
+                        stopped = true;
+                    }
                 } else {
                     let mut graph = b.graphs[m - 2].take();
                     let result =
@@ -2261,6 +2291,9 @@ impl Qwen4Model {
                         run.tokens.push(token);
                         ids.push(token);
                         committed += 1;
+                        if !stopped && !on_token(token) {
+                            stopped = true;
+                        }
                         if proposals.get(j) != Some(&token) {
                             break;
                         }
@@ -2306,10 +2339,17 @@ impl Qwen4Model {
                 run.verify += verify_start.elapsed();
                 run.proposed += proposals.len();
                 run.steps += 1;
+                if stopped {
+                    break;
+                }
             }
             self.e.stream.synchronize()?;
         } else {
-            run.steps = count - 1;
+            run.steps = run.tokens.len().saturating_sub(1);
+            run.verify = first.elapsed();
+        }
+        } else {
+            run.steps = run.tokens.len().saturating_sub(1);
             run.verify = first.elapsed();
         }
         run.decode = first.elapsed();
