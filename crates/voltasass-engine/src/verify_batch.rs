@@ -12,20 +12,8 @@ use std::{ffi::c_void, ptr};
 use voltasass_kernels_ops::NORM_THREADS;
 use voltasass_runtime::{DeviceBuffer, PinnedUpload, RuntimeError};
 
-/// Single-pass batched QPN `HMMA.884` projection reading weights directly once
-/// (no scale-split copy), maximizing HBM bandwidth efficiency for small verification
-/// batches `M = 2..16`.
-fn fast_matmul(e: &DecodeEngine, w: &Matrix, src: u64, half: u64, dst: u64, m: u32) -> R<()> {
-    layout(
-        e,
-        &e.batch.half,
-        src,
-        half,
-        [0; 2],
-        [w.k, m, 1],
-        [w.k, 0],
-        [w.pk, 0],
-    )?;
+/// Launch the batched QPN `HMMA.884` kernel on a pre-converted FP16 activation buffer.
+fn fast_matmul_half(e: &DecodeEngine, w: &Matrix, half: u64, dst: u64, m: u32) -> R<()> {
     let (f, gx, gy, block) = e.batch.small_m_for(w, m);
     launch_grid!(
         e,
@@ -40,6 +28,23 @@ fn fast_matmul(e: &DecodeEngine, w: &Matrix, src: u64, half: u64, dst: u64, m: u
         w.pk,
         w.code_bytes
     )
+}
+
+/// Single-pass batched QPN `HMMA.884` projection reading weights directly once
+/// (no scale-split copy), maximizing HBM bandwidth efficiency for small verification
+/// batches `M = 2..16`.
+fn fast_matmul(e: &DecodeEngine, w: &Matrix, src: u64, half: u64, dst: u64, m: u32) -> R<()> {
+    layout(
+        e,
+        &e.batch.half,
+        src,
+        half,
+        [0; 2],
+        [w.k, m, 1],
+        [w.k, 0],
+        [w.pk, 0],
+    )?;
+    fast_matmul_half(e, w, half, dst, m)
 }
 
 /// Output of `QwenModel::forward_verify_batch`.
@@ -270,12 +275,14 @@ pub(crate) fn run(
                 )?;
 
                 // 2. All transformer layers in a single position-parameterized graph.
-                for layer in layers.iter() {
+                // Layer 0 input RMSNorm runs once; subsequent layers fuse the previous
+                // layer's FFN residual add with the next layer's input RMSNorm via `e.fused`.
+                launch!(e, e.norm, m, NORM_THREADS; p(&sc.x), p(&layers[0].weights.input_ln), p(&sc.n), m, h, c.rms_eps)?;
+                for (li, layer) in layers.iter().enumerate() {
                     let (w, s) = (&layer.weights, &layer.s);
                     let pg = s.paged.as_ref().unwrap();
 
-                    // Input RMSNorm + batched QKV projection + optional bias.
-                    launch!(e, e.norm, m, NORM_THREADS; p(&sc.x), p(&w.input_ln), p(&sc.n), m, h, c.rms_eps)?;
+                    // Batched QKV projection + optional bias (`sc.n` already RMSNormed).
                     fast_matmul(e, &w.qkv_proj, p(&sc.n), p(&sc.half), p(&sc.raw), m)?;
                     if let Some(bias) = &w.qkv_bias {
                         let width = q + 2 * k;
@@ -340,27 +347,30 @@ pub(crate) fn run(
                         }
                     }
 
-                    // Batched O projection + Fused Residual/RMSNorm + Paired Gate/Up + SwiGLU + Down + Residual Add.
+                    // Batched O projection + Fused Residual/RMSNorm + Paired Gate/Up + Fused SwiGLU->FP16 + Down + Fused Residual/Next-RMSNorm.
                     fast_matmul(e, &w.o_proj, p(&sc.n), p(&sc.half), p(&sc.raw), m)?;
                     launch!(e, e.fused, m, NORM_THREADS; p(&sc.raw), p(&sc.x), p(&w.post_attn_ln), p(&sc.res), p(&sc.n), m, h, c.rms_eps)?;
                     fast_matmul(e, &w.gate_up, p(&sc.n), p(&sc.half), p(&sc.raw), m)?;
                     layout(
                         e,
-                        &e.batch.silu,
+                        &e.batch.silu_half,
                         p(&sc.raw),
-                        p(&sc.n),
+                        p(&sc.half),
                         [0; 2],
                         [i, m, 1],
                         [i, 0],
-                        [i, 0],
+                        [w.down_proj.pk, 0],
                     )?;
-                    fast_matmul(e, &w.down_proj, p(&sc.n), p(&sc.half), p(&sc.raw), m)?;
-                    launch!(e, e.add, (m * h).div_ceil(128), 128; p(&sc.raw), p(&sc.res), p(&sc.x), m * h)?;
+                    fast_matmul_half(e, &w.down_proj, p(&sc.half), p(&sc.raw), m)?;
+                    if let Some(next_layer) = layers.get(li + 1) {
+                        launch!(e, e.fused, m, NORM_THREADS; p(&sc.raw), p(&sc.res), p(&next_layer.weights.input_ln), p(&sc.x), p(&sc.n), m, h, c.rms_eps)?;
+                    } else {
+                        launch!(e, e.fused, m, NORM_THREADS; p(&sc.raw), p(&sc.res), p(gamma), p(&sc.x), p(&sc.norm_batch), m, h, c.rms_eps)?;
+                    }
                 }
 
-                // 3. Synchronize `model.hidden` + Final RMSNorm + batched LM Head + GPU Argmax.
+                // 3. Synchronize `model.hidden` + batched LM Head + GPU Argmax (`sc.norm_batch` already RMSNormed).
                 launch!(e, e.copy, h.div_ceil(128), 128; p(&sc.x) + 4 * u64::from((m - 1) * h), p(last_hidden), h)?;
-                launch!(e, e.norm, m, NORM_THREADS; p(&sc.x), p(gamma), p(&sc.norm_batch), m, h, c.rms_eps)?;
                 fast_matmul(e, head, p(&sc.norm_batch), p(&sc.half), p(logits_buf), m)?;
                 for t in 0..m_usize {
                     let logits_ptr = p(logits_buf) + (t * vocab * 4) as u64;
@@ -539,21 +549,21 @@ pub(crate) fn run(
                 let bucket = m <= 16;
                 let slot = (layer.graphs.is_some() && bucket).then(|| sc.graphs.entry((idx, m)).or_default());
                 super::segment(&e.stream, slot, || {
-                    // Batched O projection + Fused Residual/RMSNorm + Paired Gate/Up + SwiGLU + Down + Residual Add.
+                    // Batched O projection + Fused Residual/RMSNorm + Paired Gate/Up + Fused SwiGLU->FP16 + Down + Residual Add.
                     fast_matmul(e, &w.o_proj, p(&sc.n), p(&sc.half), p(&sc.raw), m)?;
                     launch!(e, e.fused, m, NORM_THREADS; p(&sc.raw), p(&sc.x), p(&w.post_attn_ln), p(&sc.res), p(&sc.n), m, h, c.rms_eps)?;
                     fast_matmul(e, &w.gate_up, p(&sc.n), p(&sc.half), p(&sc.raw), m)?;
                     layout(
                         e,
-                        &e.batch.silu,
+                        &e.batch.silu_half,
                         p(&sc.raw),
-                        p(&sc.n),
+                        p(&sc.half),
                         [0; 2],
                         [i, m, 1],
                         [i, 0],
-                        [i, 0],
+                        [w.down_proj.pk, 0],
                     )?;
-                    fast_matmul(e, &w.down_proj, p(&sc.n), p(&sc.half), p(&sc.raw), m)?;
+                    fast_matmul_half(e, &w.down_proj, p(&sc.half), p(&sc.raw), m)?;
                     launch!(e, e.add, (m * h).div_ceil(128), 128; p(&sc.raw), p(&sc.res), p(&sc.x), m * h)?;
 
                     Ok(())

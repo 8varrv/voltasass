@@ -15,6 +15,7 @@ pub(crate) enum Op {
     Rope,
     Gather,
     Silu,
+    SiluHalf,
 }
 pub(crate) fn image(op: Op) -> (KernelManifest, Vec<u8>) {
     use Op::*;
@@ -30,6 +31,7 @@ pub(crate) fn image(op: Op) -> (KernelManifest, Vec<u8>) {
             Rope => "batch_rope",
             Gather => "batch_embed",
             Silu => "batch_swiglu",
+            SiluHalf => "batch_swiglu_half",
         },
         vec![
             P::ptr("src"),
@@ -55,7 +57,7 @@ pub(crate) fn image(op: Op) -> (KernelManifest, Vec<u8>) {
     c.op(mov32i(4, 128));
     c.op(imad(0, 1, 4, 0));
     c.op(isetp_u32(0, Compare::Ge, 0, 18));
-    let half = matches!(op, Half | HalfResidual);
+    let half = matches!(op, Half | HalfResidual | SiluHalf);
     if !half {
         c.op(exit().pred(0, false));
     }
@@ -78,7 +80,7 @@ pub(crate) fn image(op: Op) -> (KernelManifest, Vec<u8>) {
         c.op(imad(7, 2, 19, 0));
         c.op(imad(7, 3, 20, 7));
     }
-    if matches!(op, Silu) {
+    if matches!(op, Silu | SiluHalf) {
         c.op(iadd3(7, 7, 7, RZ));
     }
     c.op(imad_wide(10, 7, 4, 10));
@@ -135,10 +137,15 @@ pub(crate) fn image(op: Op) -> (KernelManifest, Vec<u8>) {
             c.op(imad_wide(12, 18, 4, 12));
             c.store(stg(12, 27, Width::B32, Scope::Sys));
         }
-        Silu => {
+        Silu | SiluHalf => {
             let mut up = ldg(9, 10, Width::B32, Scope::Sys);
             up.lo |= 4 << 40;
-            c.result(up);
+            if half {
+                c.op(mov(9, RZ));
+                c.result(up.pred(0, true));
+            } else {
+                c.result(up);
+            }
             c.op(mov32i(5, 0x7fffffff));
             c.op(isetp_u32(0, Compare::Gt, 8, 5));
             c.op(lop3(6, 8, 5, RZ, 0xc0));
@@ -151,7 +158,12 @@ pub(crate) fn image(op: Op) -> (KernelManifest, Vec<u8>) {
             c.result(mufu(6, 6, Mufu::Rcp));
             c.op(fmul(8, 8, 6));
             c.op(fmul(8, 8, 9));
-            c.store(stg(12, 8, Width::B32, Scope::Sys));
+            if half {
+                c.result(crate::paged_append::cvt(8, 8, true));
+                c.store(crate::paged_append::narrow_store(12, 8, true));
+            } else {
+                c.store(stg(12, 8, Width::B32, Scope::Sys));
+            }
         }
         _ => c.store(stg(12, 8, Width::B32, Scope::Sys)),
     }
