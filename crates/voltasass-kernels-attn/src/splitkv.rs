@@ -790,6 +790,22 @@ impl SplitKvD256DevLenRunner {
         Self::prepare(ctx, 24, 4, capacity, splits, gated, true, 0)
     }
 
+    /// Build a 24-query, 4-KV-head runner with a compile-time split count and batched verify support.
+    pub fn new_fixed_g6_batched(
+        ctx: &CudaContext,
+        capacity: u32,
+        splits: u32,
+        gated: bool,
+        max_batch: u32,
+    ) -> Result<Self, RuntimeError> {
+        if !(2..=32).contains(&splits) || !splits.is_power_of_two() {
+            return Err(RuntimeError::InvalidArg(
+                "expected 2 to 32 power-of-two splits",
+            ));
+        }
+        Self::prepare(ctx, 24, 4, capacity, splits, gated, true, max_batch)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prepare(
         ctx: &CudaContext,
@@ -813,10 +829,13 @@ impl SplitKvD256DevLenRunner {
             gated,
             || build_d256_devlen(fixed_splits.then_some(max_splits), false),
         )?;
-        let batched = if max_batch > 1 && !fixed_splits {
+        let batched = if max_batch > 1 {
             let load =
                 |(m, bin): (KernelManifest, Vec<u8>)| ctx.load_cubin(&bin)?.get_function(&m.name);
-            let s1 = load(build_d256_devlen(None, true))?;
+            let s1 = load(build_d256_devlen(
+                fixed_splits.then_some(max_splits),
+                true,
+            ))?;
             let mg = load(build_splitkv_merge_f32(false, 256, gated, true))?;
             let bytes = (max_batch as usize)
                 .checked_mul(hq as usize)

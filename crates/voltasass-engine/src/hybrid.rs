@@ -352,8 +352,8 @@ impl HybridModel {
             input: alloc(VERIFY_ROWS * 2 * I)?,
             mix: alloc(VERIFY_ROWS * 6144)?,
             out: alloc(VERIFY_ROWS * H)?,
-            q: alloc(6144)?,
-            lse: alloc(24)?,
+            q: alloc(VERIFY_ROWS * 6144)?,
+            lse: alloc(VERIFY_ROWS * 24)?,
             mid: alloc(VERIFY_ROWS * I)?,
             logits: alloc(VERIFY_ROWS * VOCAB)?,
             tmp: alloc(512)?,
@@ -373,7 +373,13 @@ impl HybridModel {
             hmma: load(build_w4a16_qpn_k32_hmma_cubin())?,
             hmma_small_m_w4: load(build_w4a16_qpn_k32_hmma_small_m_cubin(4, 1))?,
             hmma_small_m_w8: load(build_w4a16_qpn_k32_hmma_small_m_cubin(8, 1))?,
-            attention: SplitKvD256DevLenRunner::new_fixed_g6(&ctx, capacity as u32, splits, true)?,
+            attention: SplitKvD256DevLenRunner::new_fixed_g6_batched(
+                &ctx,
+                capacity as u32,
+                splits,
+                true,
+                VERIFY_ROWS as u32,
+            )?,
             splits,
             gdn_input: projection(select_w4a16_qpn_k32_gemv_cubin(16480, H, false))?,
             attn_input: projection(select_w4a16_qpn_k32_gemv_cubin(14336, H, false))?,
@@ -1116,7 +1122,7 @@ impl HybridModel {
                             128;
                             input,
                             p(qn),
-                            p(&s.q),
+                            row(&s.q, i, 6144),
                             p(&s.cos),
                             p(&s.sin),
                             position,
@@ -1125,20 +1131,24 @@ impl HybridModel {
                             p(kc),
                             p(vc)
                         )?;
-                        unsafe {
-                            self.ops.attention.launch_with_gate(
-                                &e.stream,
-                                p(&s.q),
-                                p(kc),
-                                p(vc),
-                                row(&s.mix, i, 6144),
-                                p(&s.lse),
-                                position + 4,
-                                self.ops.splits,
-                                0.0625,
-                                Some(input),
-                            )?;
-                        }
+                    }
+                    unsafe {
+                        self.ops.attention.launch_with_gate_batched(
+                            &e.stream,
+                            m32,
+                            p(&s.q),
+                            6144 * 4,
+                            p(kc),
+                            p(vc),
+                            p(&s.mix),
+                            6144 * 4,
+                            p(&s.lse),
+                            p(&s.position) + 4,
+                            2 * 4,
+                            self.ops.splits,
+                            0.0625,
+                            Some((p(&s.input), (w.n as u32) * 4)),
+                        )?;
                     }
                 }
                 _ => unreachable!(),

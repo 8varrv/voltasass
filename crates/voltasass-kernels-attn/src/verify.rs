@@ -22,27 +22,52 @@ use splitkv::{load_args, manifest};
 ///
 /// `hq` must be a positive multiple of `hkv > 0`; `head_dim` must be 64 or 128; `m >= 1`.
 pub fn build_gqa_verify_attn_f32_cubin() -> (KernelManifest, Vec<u8>) {
+    build_gqa_verify_attn_f32_impl(false)
+}
+
+/// Device-position variant of [`build_gqa_verify_attn_f32_cubin`] for CUDA Graph capture.
+/// Takes an extra trailing `dev_ctx_len: *const u32` pointer and computes
+/// `effective_start_pos = *dev_ctx_len + start_pos`.
+pub fn build_gqa_verify_attn_f32_devpos_cubin() -> (KernelManifest, Vec<u8>) {
+    build_gqa_verify_attn_f32_impl(true)
+}
+
+fn build_gqa_verify_attn_f32_impl(devpos: bool) -> (KernelManifest, Vec<u8>) {
     use KernelParam as P;
+    let mut params = vec![
+        P::ptr("q"),
+        P::ptr("k"),
+        P::ptr("v"),
+        P::ptr("out"),
+        P::ptr("lse"),
+        P::u32("hq"),
+        P::u32("hkv"),
+        P::u32("m"),
+        P::u32("start_pos"),
+        P::u32("kv_stride"),
+        P::u32("head_dim"),
+        P::f32("scale"),
+    ];
+    if devpos {
+        params.push(P::ptr("dev_ctx_len"));
+    }
     let m = manifest(
-        "gqa_verify_attn_f32",
-        vec![
-            P::ptr("q"),
-            P::ptr("k"),
-            P::ptr("v"),
-            P::ptr("out"),
-            P::ptr("lse"),
-            P::u32("hq"),
-            P::u32("hkv"),
-            P::u32("m"),
-            P::u32("start_pos"),
-            P::u32("kv_stride"),
-            P::u32("head_dim"),
-            P::f32("scale"),
-        ],
+        if devpos {
+            "gqa_verify_attn_f32_devpos"
+        } else {
+            "gqa_verify_attn_f32"
+        },
+        params,
         62,
     );
     let mut c = Code::default();
-    load_args(&mut c, &m, &[16, 18, 20, 22, 24, 3, 4, 29, 5, 28, 6, 7]);
+    if devpos {
+        load_args(&mut c, &m, &[16, 18, 20, 22, 24, 3, 4, 29, 5, 28, 6, 7, 14]);
+        c.result(ldg(32, 14, Width::B32, Scope::Sys));
+        c.op(iadd3(5, 5, 32, RZ));
+    } else {
+        load_args(&mut c, &m, &[16, 18, 20, 22, 24, 3, 4, 29, 5, 28, 6, 7]);
+    }
     c.result(s2r(0, Special::LaneId));
     c.result(s2r(2, Special::CtaidX)); // head
     let mut y = s2r(1, Special::CtaidX);
@@ -325,6 +350,7 @@ mod tests {
     fn cuobjdump_verify_and_devpos_kernels() {
         for (m, bytes) in [
             build_gqa_verify_attn_f32_cubin(),
+            build_gqa_verify_attn_f32_devpos_cubin(),
             build_gqa_verify_paged_fp16_cubin(),
             build_gqa_verify_paged_int8_cubin(),
             build_gqa_decode_paged_fp16_gqa4_devpos_stage1_cubin(),

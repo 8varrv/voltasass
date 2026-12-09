@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 use voltasass_core::{KernelManifest, KernelParam as P};
-use voltasass_kernels_attn::build_gqa_verify_attn_f32_cubin;
+use voltasass_kernels_attn::build_gqa_verify_attn_f32_devpos_cubin;
 use voltasass_kernels_gemm::build_w4a16_qpn_k32_hmma_cubin;
 use voltasass_kernels_ops::{build_rmsnorm_f32_cubin, NORM_THREADS};
 use voltasass_pack::{
@@ -31,7 +31,7 @@ use voltasass_pack::{
     qpn::{lane_to_n, PI},
 };
 use voltasass_runtime::{
-    CudaContext, CudaFunction, CudaStream, DeviceBuffer, DeviceScalar, RuntimeError,
+    CudaContext, CudaFunction, CudaGraphExec, CudaStream, DeviceBuffer, DeviceScalar, RuntimeError,
 };
 use voltasass_toolchain::isa::*;
 
@@ -610,6 +610,118 @@ fn build_dflash2_conv_apply_cubin() -> (KernelManifest, Vec<u8>) {
     c.finish(m)
 }
 
+fn build_dflash2_set_pos_ctx_cubin() -> (KernelManifest, Vec<u8>) {
+    let mut m = manifest(
+        "dflash2_set_pos_ctx",
+        vec![P::ptr("dst"), P::u32("pos"), P::u32("ctx_len")],
+    );
+    m.max_threads_per_block = 1;
+    let mut c = Code(vec![]);
+    c.params(&m, &[10, 12, 13]);
+    c.store(stg(10, 12, Width::B32, Scope::Sys));
+    c.op(mov32i(2, 4));
+    c.op(mov32i(3, 1));
+    c.op(imad_wide(10, 2, 3, 10));
+    c.store(stg(10, 13, Width::B32, Scope::Sys));
+    c.finish(m)
+}
+
+fn build_dflash2_rope_devpos_cubin() -> (KernelManifest, Vec<u8>) {
+    let mut m = manifest(
+        "dflash2_rope_devpos",
+        vec![
+            P::ptr("data"),
+            P::ptr("cos"),
+            P::ptr("sin"),
+            P::ptr("dev_pos_ctx"),
+            P::u32("half_d"),
+            P::u32("sy"),
+            P::u32("sz"),
+        ],
+    );
+    m.max_threads_per_block = 128;
+    let mut c = Code(vec![]);
+    c.params(&m, &[10, 12, 14, 16, 18, 19, 20]);
+    for (r, dim) in [(1, 0), (2, 1), (3, 2)] {
+        let mut i = s2r(r, Special::CtaidX);
+        i.hi += dim << 8;
+        c.result(i);
+    }
+    c.result(s2r(0, Special::TidX));
+    c.op(mov32i(4, 128));
+    c.op(imad(0, 1, 4, 0));
+    c.op(isetp_u32(0, Compare::Ge, 0, 18));
+    c.op(exit().pred(0, false));
+    c.op(mov32i(4, 4));
+    c.op(imad(6, 2, 19, 0));
+    c.op(imad(6, 3, 20, 6));
+    c.op(imad_wide(10, 6, 4, 10));
+    c.op(imad_wide(22, 18, 4, 10));
+    c.result(ldg(8, 10, Width::B32, Scope::Sys));
+    c.result(ldg(9, 22, Width::B32, Scope::Sys));
+    c.result(ldg(5, 16, Width::B32, Scope::Sys));
+    c.op(iadd3(5, 5, 2, RZ));
+    c.op(imad(7, 5, 18, 0));
+    c.op(imad_wide(12, 7, 4, 12));
+    c.op(imad_wide(14, 7, 4, 14));
+    c.result(ldg(26, 12, Width::B32, Scope::Sys));
+    c.result(ldg(27, 14, Width::B32, Scope::Sys));
+    c.op(fmul(28, 9, 27));
+    c.op(mov32i(29, (-1f32).to_bits()));
+    c.op(fmul(28, 28, 29));
+    c.op(ffma(28, 8, 26, 28));
+    c.op(fmul(27, 8, 27));
+    c.op(ffma(27, 9, 26, 27));
+    c.store(stg(10, 28, Width::B32, Scope::Sys));
+    c.store(stg(22, 27, Width::B32, Scope::Sys));
+    c.finish(m)
+}
+
+fn build_dflash2_kv_append_devpos_cubin() -> (KernelManifest, Vec<u8>) {
+    let mut m = manifest(
+        "dflash2_kv_append_devpos",
+        vec![
+            P::ptr("k_src"),
+            P::ptr("v_src"),
+            P::ptr("k_cache"),
+            P::ptr("v_cache"),
+            P::ptr("dev_ctx_len"),
+            P::u32("d"),
+            P::u32("kv_w"),
+            P::u32("kv_stride"),
+        ],
+    );
+    m.max_threads_per_block = 128;
+    let mut c = Code(vec![]);
+    c.params(&m, &[10, 12, 14, 16, 18, 20, 21, 22]);
+    for (r, dim) in [(1, 0), (2, 1), (3, 2)] {
+        let mut i = s2r(r, Special::CtaidX);
+        i.hi += dim << 8;
+        c.result(i);
+    }
+    c.result(s2r(0, Special::TidX));
+    c.op(mov32i(4, 128));
+    c.op(imad(0, 1, 4, 0));
+    c.op(isetp_u32(0, Compare::Ge, 0, 20));
+    c.op(exit().pred(0, false));
+    c.result(ldg(5, 18, Width::B32, Scope::Sys));
+    c.op(imad(6, 2, 21, 0));
+    c.op(imad(6, 3, 20, 6));
+    c.op(mov32i(4, 4));
+    c.op(imad_wide(10, 6, 4, 10));
+    c.op(imad_wide(12, 6, 4, 12));
+    c.result(ldg(8, 10, Width::B32, Scope::Sys));
+    c.result(ldg(9, 12, Width::B32, Scope::Sys));
+    c.op(iadd3(5, 5, 2, RZ));
+    c.op(imad(7, 3, 22, 5));
+    c.op(imad(7, 7, 20, 0));
+    c.op(imad_wide(14, 7, 4, 14));
+    c.op(imad_wide(16, 7, 4, 16));
+    c.store(stg(14, 8, Width::B32, Scope::Sys));
+    c.store(stg(16, 9, Width::B32, Scope::Sys));
+    c.finish(m)
+}
+
 struct DFlash2LayerWeights {
     input_ln: DeviceBuffer,
     post_attn_ln: DeviceBuffer,
@@ -639,7 +751,10 @@ struct DFlash2Ops {
     half: CudaFunction,
     rope: CudaFunction,
     silu: CudaFunction,
-    attn: CudaFunction,
+    attn_devpos: CudaFunction,
+    set_pos_ctx: CudaFunction,
+    rope_devpos: CudaFunction,
+    kv_append_devpos: CudaFunction,
     gemm_f32: CudaFunction,
     conv_apply: CudaFunction,
 }
@@ -653,23 +768,24 @@ struct DFlash2Scratch {
     ctx_k: DeviceBuffer,
     ctx_v: DeviceBuffer,
     // Draft block scratch (sized for W = block_size, padded to >= 8 rows for gemm_f32)
-    x: DeviceBuffer,        // [W, H]
-    y: DeviceBuffer,        // [W, H]
-    n: DeviceBuffer,        // [max(W, 8), H]
-    delta: DeviceBuffer,    // [W, 2 * K_conv * groups]
-    prepared: DeviceBuffer, // [W, H]
-    half: DeviceBuffer,     // [W, max(H, I, Q)] FP16
-    q: DeviceBuffer,        // [W, Hq * D]
-    k: DeviceBuffer,        // [W, Hkv * D]
-    v: DeviceBuffer,        // [W, Hkv * D]
-    attn_out: DeviceBuffer, // [W, Hq * D]
-    lse: DeviceBuffer,      // [Hq]
-    o: DeviceBuffer,        // [W, H]
-    gu_out: DeviceBuffer,   // [W, 2 * I]
-    mid: DeviceBuffer,      // [W, I]
-    z: DeviceBuffer,        // [W, H]
-    h_out: DeviceBuffer,    // [W + 8, H] (extra rows ensure h_out[1..] has >= 8 readable rows)
-    proj_h: DeviceBuffer,   // [W, selector_rank]
+    x: DeviceBuffer,           // [W, H]
+    y: DeviceBuffer,           // [W, H]
+    n: DeviceBuffer,           // [max(W, 8), H]
+    delta: DeviceBuffer,       // [W, 2 * K_conv * groups]
+    prepared: DeviceBuffer,    // [W, H]
+    half: DeviceBuffer,        // [W, max(H, I, Q)] FP16
+    q: DeviceBuffer,           // [W, Hq * D]
+    k: DeviceBuffer,           // [W, Hkv * D]
+    v: DeviceBuffer,           // [W, Hkv * D]
+    attn_out: DeviceBuffer,    // [W, Hq * D]
+    lse: DeviceBuffer,         // [Hq]
+    o: DeviceBuffer,           // [W, H]
+    gu_out: DeviceBuffer,      // [W, 2 * I]
+    mid: DeviceBuffer,         // [W, I]
+    z: DeviceBuffer,           // [W, H]
+    h_out: DeviceBuffer,       // [W + 8, H] (extra rows ensure h_out[1..] has >= 8 readable rows)
+    proj_h: DeviceBuffer,      // [W, selector_rank]
+    dev_pos_ctx: DeviceBuffer, // [pos, ctx_len] u32 pair for CUDA Graph replay
     // RoPE cos/sin tables [rope_cap, head_dim / 2]
     cos: DeviceBuffer,
     sin: DeviceBuffer,
@@ -697,6 +813,8 @@ fn bf16_to_f32(bits: u16) -> f32 {
 
 /// DFlash 2 block-diffusion draft model resident on SM70 V100.
 pub struct DFlash2DraftModel {
+    // Drop captured graph before device buffers and CUDA context.
+    draft_graph: Option<(u64, usize, CudaGraphExec)>,
     ctx: CudaContext,
     config: DFlash2Config,
     fc: QpnMatrix,
@@ -880,7 +998,10 @@ impl DFlash2DraftModel {
             half: load_fn(image(Op::Half))?,
             rope: load_fn(image(Op::Rope))?,
             silu: load_fn(image(Op::Silu))?,
-            attn: load_fn(build_gqa_verify_attn_f32_cubin())?,
+            attn_devpos: load_fn(build_gqa_verify_attn_f32_devpos_cubin())?,
+            set_pos_ctx: load_fn(build_dflash2_set_pos_ctx_cubin())?,
+            rope_devpos: load_fn(build_dflash2_rope_devpos_cubin())?,
+            kv_append_devpos: load_fn(build_dflash2_kv_append_devpos_cubin())?,
             gemm_f32: load_fn(build_dflash2_gemm_f32_cubin())?,
             conv_apply: load_fn(build_dflash2_conv_apply_cubin())?,
         };
@@ -920,6 +1041,7 @@ impl DFlash2DraftModel {
             z: ctx.alloc(w * h * 4)?,
             h_out: ctx.alloc((w + 8) * h * 4)?,
             proj_h: ctx.alloc(w * config.selector_rank * 4)?,
+            dev_pos_ctx: ctx.alloc(8)?,
             cos,
             sin,
             rope_cap,
@@ -936,6 +1058,7 @@ impl DFlash2DraftModel {
             vocab_size: config.vocab_size,
         };
         Ok(Self {
+            draft_graph: None,
             ctx,
             config,
             fc,
@@ -1248,9 +1371,46 @@ impl DFlash2DraftModel {
         pos: usize,
     ) -> R<(u64, u64)> {
         let w = self.config.block_size;
-        let w32 = w as u32;
         self.ensure_rope_capacity(pos + w)?;
+        let h = self.config.hidden_size;
+        let p = DeviceBuffer::device_ptr;
+        let draft_hidden_ptr = p(&self.scratch.h_out) + (h * 4) as u64;
 
+        launch_grid_on!(
+            stream,
+            &self.ops.set_pos_ctx,
+            [1, 1, 1],
+            1;
+            p(&self.scratch.dev_pos_ctx),
+            pos as u32,
+            self.ctx_len as u32
+        )?;
+
+        if let Some((cached_embed, cached_cap, ref graph)) = self.draft_graph {
+            if cached_embed == embed_ptr && cached_cap == self.scratch.rope_cap {
+                graph.launch(stream)?;
+                return Ok((draft_hidden_ptr, p(&self.scratch.proj_h)));
+            }
+        }
+
+        self.draft_graph = None;
+        stream.begin_capture()?;
+        let res = self.record_draft_block_hidden(stream, embed_ptr);
+        let graph = match res {
+            Ok(()) => stream.end_capture()?.instantiate()?,
+            Err(e) => {
+                let _ = stream.end_capture();
+                return Err(e);
+            }
+        };
+        graph.launch(stream)?;
+        self.draft_graph = Some((embed_ptr, self.scratch.rope_cap, graph));
+        Ok((draft_hidden_ptr, p(&self.scratch.proj_h)))
+    }
+
+    fn record_draft_block_hidden(&self, stream: &CudaStream, embed_ptr: u64) -> R<()> {
+        let w = self.config.block_size;
+        let w32 = w as u32;
         let h = self.config.hidden_size;
         let h32 = h as u32;
         let inter = self.config.intermediate_size as u32;
@@ -1281,9 +1441,10 @@ impl DFlash2DraftModel {
             [h32, 0],
         )?;
 
-        let cos_ptr = p(&self.scratch.cos) + (pos * half_d as usize * 4) as u64;
-        let sin_ptr = p(&self.scratch.sin) + (pos * half_d as usize * 4) as u64;
-        let draft_kv_off = (self.ctx_len * d as usize * 4) as u64;
+        let dev_pos_ptr = p(&self.scratch.dev_pos_ctx);
+        let dev_ctx_len_ptr = dev_pos_ptr + 4;
+        let cos_base = p(&self.scratch.cos);
+        let sin_base = p(&self.scratch.sin);
 
         for (layer, kv) in self.layers.iter().zip(&self.kv_caches) {
             // 1. n = rmsnorm(x, input_layernorm)
@@ -1378,47 +1539,47 @@ impl DFlash2DraftModel {
                 d,
                 eps
             )?;
-            Self::layout_on(
+            launch_grid_on!(
                 stream,
-                &self.ops.rope,
+                &self.ops.rope_devpos,
+                [half_d.div_ceil(128), w32, hq],
+                128;
                 p(&self.scratch.q),
-                p(&self.scratch.q),
-                [cos_ptr, sin_ptr],
-                [half_d, w32, hq],
-                [q_w, d],
-                [q_w, d],
+                cos_base,
+                sin_base,
+                dev_pos_ptr,
+                half_d,
+                q_w,
+                d
             )?;
-            Self::layout_on(
+            launch_grid_on!(
                 stream,
-                &self.ops.rope,
+                &self.ops.rope_devpos,
+                [half_d.div_ceil(128), w32, hkv],
+                128;
                 p(&self.scratch.k),
-                p(&self.scratch.k),
-                [cos_ptr, sin_ptr],
-                [half_d, w32, hkv],
-                [kv_w, d],
-                [kv_w, d],
+                cos_base,
+                sin_base,
+                dev_pos_ptr,
+                half_d,
+                kv_w,
+                d
             )?;
 
             // 4. Temporarily place draft K/V right after ctx_len (ctx_len is NOT incremented).
-            Self::layout_on(
+            launch_grid_on!(
                 stream,
-                &self.ops.copy,
+                &self.ops.kv_append_devpos,
+                [d.div_ceil(128), w32, hkv],
+                128;
                 p(&self.scratch.k),
-                p(&kv.k) + draft_kv_off,
-                [0; 2],
-                [d, w32, hkv],
-                [kv_w, d],
-                [d, kv_stride * d],
-            )?;
-            Self::layout_on(
-                stream,
-                &self.ops.copy,
                 p(&self.scratch.v),
-                p(&kv.v) + draft_kv_off,
-                [0; 2],
-                [d, w32, hkv],
-                [kv_w, d],
-                [d, kv_stride * d],
+                p(&kv.k),
+                p(&kv.v),
+                dev_ctx_len_ptr,
+                d,
+                kv_w,
+                kv_stride
             )?;
 
             // 5. GQA Attention:
@@ -1427,14 +1588,14 @@ impl DFlash2DraftModel {
             for i in 0..w {
                 let q_row = p(&self.scratch.q) + (i * q_w as usize * 4) as u64;
                 let out_row = p(&self.scratch.attn_out) + (i * q_w as usize * 4) as u64;
-                let start_pos_arg = if self.config.is_causal {
-                    (self.ctx_len + i) as u32
+                let pos_offset_arg = if self.config.is_causal {
+                    i as u32
                 } else {
-                    (self.ctx_len + w - 1) as u32
+                    (w - 1) as u32
                 };
                 launch_grid_on!(
                     stream,
-                    &self.ops.attn,
+                    &self.ops.attn_devpos,
                     [hq, 1, 1],
                     32;
                     q_row,
@@ -1445,10 +1606,11 @@ impl DFlash2DraftModel {
                     hq,
                     hkv,
                     1u32,
-                    start_pos_arg,
+                    pos_offset_arg,
                     kv_stride,
                     d,
-                    scale
+                    scale,
+                    dev_ctx_len_ptr
                 )?;
             }
 
@@ -1595,7 +1757,7 @@ impl DFlash2DraftModel {
             h,
         )?;
 
-        Ok((draft_hidden_ptr, p(&self.scratch.proj_h)))
+        Ok(())
     }
 
     /// Copy the computed `proj_h [block_size - 1, selector_rank]` tensor to host memory.
