@@ -1,7 +1,8 @@
 use crate::chat::{
-    parse_tool_choice, parse_tools, render_chat_with_template, ChatRenderOptions, ChatTemplate,
-    ToolChoice, ToolDefinition,
+    parse_tool_choice, parse_tools, render_chat_with_jinja_messages, render_chat_with_template,
+    ChatRenderOptions, ChatTemplate, ToolChoice, ToolDefinition,
 };
+use crate::jinja::JinjaValue;
 use crate::json::{parse, quote, Json};
 use crate::prod_middleware::{
     openai_to_anthropic_response, AnthropicSseTranslator, OpenAiChatRequest, OpenAiChatResponse,
@@ -729,6 +730,7 @@ impl Completion {
                 }
             }
             let total_images: usize = mm_msgs.iter().map(|m| m.image_count()).sum();
+            let mut jinja_msgs: Vec<JinjaValue> = Vec::with_capacity(mm_msgs.len());
             let owned_text_msgs: Vec<(String, String)> = if total_images > 0 {
                 let Some(v_rt) = vision else {
                     return Err(
@@ -762,20 +764,65 @@ impl Completion {
                     &VisionPlaceholderTemplate::qwen_vl(),
                 )
                 .map_err(|e| e.to_string())?;
-                expanded
+                let msgs: Vec<(String, String)> = expanded
                     .messages
                     .into_iter()
                     .map(|m| (m.role, m.content))
-                    .collect()
+                    .collect();
+                for (r, c) in &msgs {
+                    let mut map = std::collections::BTreeMap::new();
+                    map.insert("role".to_owned(), JinjaValue::Str(r.clone()));
+                    map.insert("content".to_owned(), JinjaValue::Str(c.clone()));
+                    jinja_msgs.push(JinjaValue::Map(map));
+                }
+                msgs
             } else {
                 let mut text_msgs: Vec<(String, String)> = Vec::with_capacity(mm_msgs.len());
                 for m in mm_msgs {
-                    let mut text = String::new();
+                    let mut raw_text = String::new();
                     for part in m.parts {
                         if let ContentPart::Text(s) = part {
-                            text.push_str(&s);
+                            raw_text.push_str(&s);
                         }
                     }
+                    let mut jmap = std::collections::BTreeMap::new();
+                    jmap.insert("role".to_owned(), JinjaValue::Str(m.role.clone()));
+                    jmap.insert("content".to_owned(), JinjaValue::Str(raw_text.clone()));
+                    if let Some(tc_id) = &m.tool_call_id {
+                        jmap.insert("tool_call_id".to_owned(), JinjaValue::Str(tc_id.clone()));
+                    }
+                    if !m.tool_calls.is_empty() {
+                        let jcalls: Vec<JinjaValue> = m
+                            .tool_calls
+                            .iter()
+                            .map(|tc| {
+                                let mut fobj = std::collections::BTreeMap::new();
+                                fobj.insert("name".to_owned(), JinjaValue::Str(tc.name.clone()));
+                                let args_raw = tc.arguments.trim();
+                                let args_val = if args_raw.is_empty() {
+                                    JinjaValue::Map(std::collections::BTreeMap::new())
+                                } else {
+                                    JinjaValue::from_json_str(args_raw)
+                                        .unwrap_or_else(|_| JinjaValue::Str(args_raw.to_owned()))
+                                };
+                                fobj.insert("arguments".to_owned(), args_val);
+                                let mut tc_obj = std::collections::BTreeMap::new();
+                                if let Some(id) = &tc.id {
+                                    tc_obj.insert("id".to_owned(), JinjaValue::Str(id.clone()));
+                                }
+                                tc_obj.insert(
+                                    "type".to_owned(),
+                                    JinjaValue::Str("function".to_owned()),
+                                );
+                                tc_obj.insert("function".to_owned(), JinjaValue::Map(fobj));
+                                JinjaValue::Map(tc_obj)
+                            })
+                            .collect();
+                        jmap.insert("tool_calls".to_owned(), JinjaValue::List(jcalls));
+                    }
+                    jinja_msgs.push(JinjaValue::Map(jmap));
+
+                    let mut text = raw_text;
                     if m.role == "assistant" && !m.tool_calls.is_empty() {
                         for tc in &m.tool_calls {
                             if !text.is_empty() && !text.ends_with('\n') {
@@ -842,7 +889,13 @@ impl Completion {
                 tools,
                 tool_choice,
             };
-            render_chat_with_template(&messages, kind, &render_opts, chat_template)
+            render_chat_with_jinja_messages(
+                &messages,
+                &jinja_msgs,
+                kind,
+                &render_opts,
+                chat_template,
+            )
         } else {
             obj.get("prompt")
                 .ok_or("missing prompt")?

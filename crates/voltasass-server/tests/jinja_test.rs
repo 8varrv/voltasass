@@ -305,3 +305,87 @@ fn tokenizer_config_extraction_and_language_features() {
     let rendered = render(expr_tpl, &vars).unwrap();
     assert_eq!(rendered, "ALPHA:buzz;ok;|len=4|slice=p1-p2|rev=cba");
 }
+
+#[test]
+fn macro_tuples_loop_neighbors_filters_and_generation() {
+    let tpl = r#"{%- set counter = namespace(n=0) -%}
+{%- macro fmt(val, prefix='[', suffix=']') -%}
+    {%- set counter.n = counter.n + 1 -%}
+    {{- prefix ~ val ~ suffix -}}
+{%- endmacro -%}
+{%- set effort = 'xhigh' -%}
+{%- if effort not in ('xhigh', 'medium', 'low') -%}BAD{%- endif -%}
+{%- set rows = [{'pos': 2, 'name': 'b'}, {'pos': 0, 'name': 'a'}, {'pos': 1, 'name': 'c'}] -%}
+{%- for r in rows | sort(attribute='pos') -%}
+    {%- if loop.previtem -%},{%- endif -%}
+    {%- generation -%}{{- fmt(r.name) -}}{%- endgeneration -%}
+    {%- if not loop.last and loop.nextitem.name == 'b' -%}->{%- endif -%}
+{%- endfor -%}
+|n={{ counter.n }}|kv={%- for k, v in mapping | items -%}{{ k }}={{ v | tojson | safe }};{%- endfor -%}"#;
+
+    let mut vars = BTreeMap::new();
+    let mut m = BTreeMap::new();
+    m.insert("a".to_string(), JinjaValue::Int(1));
+    m.insert("b".to_string(), JinjaValue::Str("ok".to_string()));
+    vars.insert("mapping".to_string(), JinjaValue::Map(m));
+
+    let rendered = render(tpl, &vars).unwrap();
+    assert_eq!(rendered, "[a],[c]->,[b]|n=3|kv=a=1;b=\"ok\";");
+}
+
+#[test]
+fn real_qwen38_and_qwen4_gguf_templates_if_present() {
+    use voltasass_server::chat::{ChatRenderOptions, ChatTemplate, ToolChoice, ToolDefinition};
+    use voltasass_server::openai::Completion;
+    use voltasass_engine::model::ModelType;
+
+    let body = r#"{
+        "model": "qwen",
+        "messages": [
+            {"role": "system", "content": "You are a coding agent."},
+            {"role": "user", "content": "Inspect files."},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "list_dir", "arguments": "{\"path\": \".\"}"}},
+                {"id": "call_2", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"Cargo.toml\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_2", "content": "[package]\nname=\"demo\""},
+            {"role": "tool", "tool_call_id": "call_1", "content": "Cargo.toml\nsrc"}
+        ],
+        "tools": [
+            {"type": "function", "function": {"name": "list_dir", "description": "List dir", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}},
+            {"type": "function", "function": {"name": "read_file", "description": "Read file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}
+        ]
+    }"#;
+
+    for (path, expect_tool_tag) in [
+        (r"D:\SASS\target\qwen38_tpl.jinja", "<tool_response>"),
+        (r"D:\SASS\target\qwen4_tpl.jinja", "<|im_start|>tool"),
+    ] {
+        let Ok(tpl_str) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let tpl = ChatTemplate {
+            template: tpl_str,
+            bos_token: String::new(),
+            eos_token: String::new(),
+        };
+        let comp = Completion::parse_with_context(body, true, ModelType::Qwen3, Some(&tpl), None)
+            .unwrap_or_else(|e| panic!("failed to parse with {path}: {e}"));
+        assert!(
+            comp.prompt.contains("<function=list_dir>"),
+            "{path} did not render native XML tool_call: {}",
+            comp.prompt
+        );
+        assert!(
+            comp.prompt.contains("<parameter=path>\n.\n</parameter>"),
+            "{path} did not render XML parameter: {}",
+            comp.prompt
+        );
+        assert!(
+            comp.prompt.contains(expect_tool_tag),
+            "{path} missing {expect_tool_tag}: {}",
+            comp.prompt
+        );
+        let _ = (ChatRenderOptions::default(), ToolChoice::Auto, ToolDefinition { name: String::new(), raw_json: String::new() });
+    }
+}

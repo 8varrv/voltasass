@@ -297,12 +297,25 @@ pub fn render_chat_with_template(
     opts: &ChatRenderOptions,
     template: Option<&ChatTemplate>,
 ) -> String {
+    let jinja_msgs: Vec<JinjaValue> = messages
+        .iter()
+        .map(|m| ChatTemplateContext::message(m.role, m.content))
+        .collect();
+    render_chat_with_jinja_messages(messages, &jinja_msgs, kind, opts, template)
+}
+
+/// Renders chat messages using `template` with structured `jinja_messages`
+/// (preserving `tool_calls` and `tool_call_id` for native Jinja tool-calling
+/// templates), falling back to built-in `chatml()` / `llama3()` using `messages`.
+pub fn render_chat_with_jinja_messages(
+    messages: &[ChatMessage<'_>],
+    jinja_messages: &[JinjaValue],
+    kind: ModelType,
+    opts: &ChatRenderOptions,
+    template: Option<&ChatTemplate>,
+) -> String {
     if let Some(tpl) = template {
-        let jinja_msgs: Vec<JinjaValue> = messages
-            .iter()
-            .map(|m| ChatTemplateContext::message(m.role, m.content))
-            .collect();
-        let mut ctx = ChatTemplateContext::new(jinja_msgs);
+        let mut ctx = ChatTemplateContext::new(jinja_messages.to_vec());
         ctx.bos_token = tpl.bos_token.clone();
         ctx.eos_token = tpl.eos_token.clone();
         ctx.add_generation_prompt = true;

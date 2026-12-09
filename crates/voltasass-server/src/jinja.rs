@@ -240,6 +240,7 @@ pub fn render_chat_template(
 
 /// Renders an arbitrary Jinja2 template string with the given top-level variables.
 pub fn render(template: &str, vars: &BTreeMap<String, JinjaValue>) -> Result<String, JinjaError> {
+    let template = template.trim_start_matches('\u{feff}');
     let blocks = tokenize_template(template)?;
     let ast = parse_blocks(&blocks)?;
     let mut env = Env::new(vars.clone());
@@ -575,6 +576,12 @@ enum Stmt {
         target: SetTarget,
         expr: Expr,
     },
+    Macro {
+        name: String,
+        params: Vec<(String, Option<Expr>)>,
+        body: Vec<Stmt>,
+    },
+    Generation(Vec<Stmt>),
 }
 
 #[derive(Debug, Clone)]
@@ -786,6 +793,42 @@ fn parse_stmt_list(
                         out.push(Stmt::Set { target, expr });
                         *idx += 1;
                     }
+                    "macro" => {
+                        let rest = raw[5..].trim();
+                        let (name, params) = parse_macro_header(rest)?;
+                        *idx += 1;
+                        let body = parse_stmt_list(blocks, idx, &["endmacro"])?;
+                        if *idx >= blocks.len() {
+                            return Err(JinjaError::Parse("unclosed {% macro %} block".into()));
+                        }
+                        if let Block::Stmt(end_raw) = &blocks[*idx] {
+                            if stmt_keyword(end_raw) != "endmacro" {
+                                return Err(JinjaError::Parse(format!(
+                                    "expected endmacro, got '{end_raw}'"
+                                )));
+                            }
+                        }
+                        *idx += 1;
+                        out.push(Stmt::Macro { name, params, body });
+                    }
+                    "generation" => {
+                        *idx += 1;
+                        let body = parse_stmt_list(blocks, idx, &["endgeneration"])?;
+                        if *idx >= blocks.len() {
+                            return Err(JinjaError::Parse(
+                                "unclosed {% generation %} block".into(),
+                            ));
+                        }
+                        if let Block::Stmt(end_raw) = &blocks[*idx] {
+                            if stmt_keyword(end_raw) != "endgeneration" {
+                                return Err(JinjaError::Parse(format!(
+                                    "expected endgeneration, got '{end_raw}'"
+                                )));
+                            }
+                        }
+                        *idx += 1;
+                        out.push(Stmt::Generation(body));
+                    }
                     other => {
                         return Err(JinjaError::Parse(format!(
                             "unsupported statement tag '{{% {other} %}}'"
@@ -815,6 +858,45 @@ fn parse_for_header(src: &str) -> Result<(String, Option<String>, Expr), JinjaEr
         return Err(JinjaError::Parse("trailing tokens in for loop".into()));
     }
     Ok((var, second_var, iter))
+}
+
+fn parse_macro_header(src: &str) -> Result<(String, Vec<(String, Option<Expr>)>), JinjaError> {
+    let toks = lex_expr(src)?;
+    let mut p = ExprParser::new(&toks);
+    let name = p.expect_ident()?;
+    if !p.eat(&Tok::LParen) {
+        return Err(JinjaError::Parse("expected '(' in macro definition".into()));
+    }
+    let mut params = Vec::new();
+    if !p.eat(&Tok::RParen) {
+        loop {
+            let param = p.expect_ident()?;
+            let default = if p.eat(&Tok::Eq) {
+                Some(p.parse_expr()?)
+            } else {
+                None
+            };
+            params.push((param, default));
+            if p.eat(&Tok::Comma) {
+                if p.eat(&Tok::RParen) {
+                    break;
+                }
+                continue;
+            }
+            if p.eat(&Tok::RParen) {
+                break;
+            }
+            return Err(JinjaError::Parse(
+                "expected ',' or ')' in macro parameter list".into(),
+            ));
+        }
+    }
+    if !p.at_end() {
+        return Err(JinjaError::Parse(
+            "trailing tokens in macro definition".into(),
+        ));
+    }
+    Ok((name, params))
 }
 
 fn parse_set_stmt(src: &str) -> Result<(SetTarget, Expr), JinjaError> {
@@ -1261,11 +1343,34 @@ impl<'a> ExprParser<'a> {
                 _ => Ok(Expr::Var(s.clone())),
             },
             Some(Tok::LParen) => {
-                let e = self.parse_expr()?;
-                if !self.eat(&Tok::RParen) {
-                    return Err(JinjaError::Parse("expected ')'".into()));
+                if self.eat(&Tok::RParen) {
+                    return Ok(Expr::List(Vec::new()));
                 }
-                Ok(e)
+                let first = self.parse_expr()?;
+                if self.eat(&Tok::Comma) {
+                    let mut items = vec![first];
+                    if !self.eat(&Tok::RParen) {
+                        loop {
+                            items.push(self.parse_expr()?);
+                            if self.eat(&Tok::Comma) {
+                                if self.eat(&Tok::RParen) {
+                                    break;
+                                }
+                                continue;
+                            }
+                            if self.eat(&Tok::RParen) {
+                                break;
+                            }
+                            return Err(JinjaError::Parse("expected ',' or ')' in tuple".into()));
+                        }
+                    }
+                    Ok(Expr::List(items))
+                } else {
+                    if !self.eat(&Tok::RParen) {
+                        return Err(JinjaError::Parse("expected ')'".into()));
+                    }
+                    Ok(first)
+                }
             }
             Some(Tok::LBracket) => {
                 let mut items = Vec::new();
@@ -1322,15 +1427,31 @@ impl<'a> ExprParser<'a> {
 // 4. Evaluator
 // ============================================================================
 
+#[derive(Clone)]
+struct MacroDef {
+    params: Vec<(String, Option<Expr>)>,
+    body: Vec<Stmt>,
+}
+
 struct Env {
     scopes: Vec<BTreeMap<String, JinjaValue>>,
+    macros: BTreeMap<String, MacroDef>,
 }
 
 impl Env {
     fn new(globals: BTreeMap<String, JinjaValue>) -> Self {
         Self {
             scopes: vec![globals],
+            macros: BTreeMap::new(),
         }
+    }
+
+    fn define_macro(&mut self, name: String, def: MacroDef) {
+        self.macros.insert(name, def);
+    }
+
+    fn get_macro(&self, name: &str) -> Option<MacroDef> {
+        self.macros.get(name).cloned()
     }
 
     fn push_scope(&mut self) {
@@ -1431,7 +1552,8 @@ fn eval_stmts(stmts: &[Stmt], env: &mut Env, out: &mut String) -> Result<(), Jin
                 }
                 let total = items.len();
                 env.push_scope();
-                for (idx, item) in items.into_iter().enumerate() {
+                for idx in 0..total {
+                    let item = items[idx].clone();
                     let mut loop_obj = BTreeMap::new();
                     loop_obj.insert("index0".to_string(), JinjaValue::Int(idx as i64));
                     loop_obj.insert("index".to_string(), JinjaValue::Int((idx + 1) as i64));
@@ -1445,6 +1567,22 @@ fn eval_stmts(stmts: &[Stmt], env: &mut Env, out: &mut String) -> Result<(), Jin
                     loop_obj.insert(
                         "revindex".to_string(),
                         JinjaValue::Int((total - idx) as i64),
+                    );
+                    loop_obj.insert(
+                        "previtem".to_string(),
+                        if idx > 0 {
+                            items[idx - 1].clone()
+                        } else {
+                            JinjaValue::Undefined
+                        },
+                    );
+                    loop_obj.insert(
+                        "nextitem".to_string(),
+                        if idx + 1 < total {
+                            items[idx + 1].clone()
+                        } else {
+                            JinjaValue::Undefined
+                        },
                     );
                     env.set_var("loop".to_string(), JinjaValue::Map(loop_obj));
                     if let Some(second) = second_var {
@@ -1466,6 +1604,18 @@ fn eval_stmts(stmts: &[Stmt], env: &mut Env, out: &mut String) -> Result<(), Jin
                     eval_stmts(body, env, out)?;
                 }
                 env.pop_scope();
+            }
+            Stmt::Macro { name, params, body } => {
+                env.define_macro(
+                    name.clone(),
+                    MacroDef {
+                        params: params.clone(),
+                        body: body.clone(),
+                    },
+                );
+            }
+            Stmt::Generation(body) => {
+                eval_stmts(body, env, out)?;
             }
         }
     }
@@ -1706,7 +1856,35 @@ fn eval_expr(expr: &Expr, env: &mut Env) -> Result<JinjaValue, JinjaError> {
                     let receiver = eval_expr(obj, env)?;
                     eval_method(receiver, name, &pos, &kw)
                 }
-                Expr::Var(fn_name) => eval_builtin(fn_name, &pos, &kw),
+                Expr::Var(fn_name) => {
+                    if let Some(macro_def) = env.get_macro(fn_name) {
+                        let mut bound = Vec::with_capacity(macro_def.params.len());
+                        for (idx, (param_name, default_expr)) in macro_def.params.iter().enumerate()
+                        {
+                            let val = if idx < pos.len() {
+                                pos[idx].clone()
+                            } else if let Some(v) = kw.get(param_name) {
+                                v.clone()
+                            } else if let Some(def) = default_expr {
+                                eval_expr(def, env)?
+                            } else {
+                                JinjaValue::Undefined
+                            };
+                            bound.push((param_name.clone(), val));
+                        }
+                        env.push_scope();
+                        for (k, v) in bound {
+                            env.set_var(k, v);
+                        }
+                        let mut rendered = String::new();
+                        let res = eval_stmts(&macro_def.body, env, &mut rendered);
+                        env.pop_scope();
+                        res?;
+                        Ok(JinjaValue::Str(rendered))
+                    } else {
+                        eval_builtin(fn_name, &pos, &kw)
+                    }
+                }
                 _ => Err(JinjaError::Eval("callee is not callable".into())),
             }
         }
@@ -2021,13 +2199,52 @@ fn apply_filter(
     val: JinjaValue,
     name: &str,
     pos: &[JinjaValue],
-    _kw: &BTreeMap<String, JinjaValue>,
+    kw: &BTreeMap<String, JinjaValue>,
 ) -> Result<JinjaValue, JinjaError> {
     match name {
         "trim" => Ok(JinjaValue::Str(val.to_render_string().trim().to_string())),
         "lower" => Ok(JinjaValue::Str(val.to_render_string().to_lowercase())),
         "upper" => Ok(JinjaValue::Str(val.to_render_string().to_uppercase())),
         "tojson" => Ok(JinjaValue::Str(val.to_json_string())),
+        "safe" => Ok(val),
+        "items" => match val {
+            JinjaValue::Map(m) => Ok(JinjaValue::List(
+                m.into_iter()
+                    .map(|(k, v)| JinjaValue::List(vec![JinjaValue::Str(k), v]))
+                    .collect(),
+            )),
+            JinjaValue::Undefined | JinjaValue::None => Ok(JinjaValue::List(Vec::new())),
+            _ => Err(JinjaError::Eval("items filter expects mapping".into())),
+        },
+        "sort" => match val {
+            JinjaValue::List(mut items) => {
+                let reverse = kw.get("reverse").is_some_and(JinjaValue::is_truthy)
+                    || pos.first().is_some_and(JinjaValue::is_truthy);
+                let attr = kw.get("attribute").and_then(|v| match v {
+                    JinjaValue::Str(s) => Some(s.as_str()),
+                    _ => None,
+                });
+                items.sort_by(|a, b| {
+                    let ka = match (attr, a) {
+                        (Some(k), JinjaValue::Map(m)) => m.get(k).unwrap_or(&JinjaValue::Undefined),
+                        _ => a,
+                    };
+                    let kb = match (attr, b) {
+                        (Some(k), JinjaValue::Map(m)) => m.get(k).unwrap_or(&JinjaValue::Undefined),
+                        _ => b,
+                    };
+                    let ord = ka.cmp_val(kb).unwrap_or(std::cmp::Ordering::Equal);
+                    if reverse {
+                        ord.reverse()
+                    } else {
+                        ord
+                    }
+                });
+                Ok(JinjaValue::List(items))
+            }
+            JinjaValue::Undefined | JinjaValue::None => Ok(JinjaValue::List(Vec::new())),
+            _ => Err(JinjaError::Eval("sort filter expects list".into())),
+        },
         "string" => Ok(JinjaValue::Str(val.to_render_string())),
         "bool" => Ok(JinjaValue::Bool(val.is_truthy())),
         "int" => match val {
