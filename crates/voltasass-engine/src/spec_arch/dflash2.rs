@@ -767,6 +767,7 @@ struct DFlash2Scratch {
     ctx_norm: DeviceBuffer,
     ctx_k: DeviceBuffer,
     ctx_v: DeviceBuffer,
+    kv_shift_tmp: DeviceBuffer, // [Hkv, sliding_window, D] staging for race-free window shift
     // Draft block scratch (sized for W = block_size, padded to >= 8 rows for gemm_f32)
     x: DeviceBuffer,           // [W, H]
     y: DeviceBuffer,           // [W, H]
@@ -1024,6 +1025,9 @@ impl DFlash2DraftModel {
             ctx_norm: ctx.alloc(max_ctx_chunk * h * 4)?,
             ctx_k: ctx.alloc(max_ctx_chunk * kv_w * 4)?,
             ctx_v: ctx.alloc(max_ctx_chunk * kv_w * 4)?,
+            kv_shift_tmp: ctx.alloc(
+                config.num_key_value_heads * config.sliding_window * config.head_dim * 4,
+            )?,
             x: ctx.alloc(w * h * 4)?,
             y: ctx.alloc(w * h * 4)?,
             n: ctx.alloc(w.max(8) * h * 4)?,
@@ -1107,6 +1111,7 @@ impl DFlash2DraftModel {
             self.config.head_dim,
             self.config.rope_theta,
         )?;
+        self.draft_graph = None;
         self.scratch.cos = cos;
         self.scratch.sin = sin;
         self.scratch.rope_cap = new_cap;
@@ -1268,18 +1273,30 @@ impl DFlash2DraftModel {
                 let keep = win.saturating_sub(chunk);
                 let shift_from = self.ctx_len.saturating_sub(keep);
                 if keep > 0 && shift_from > 0 {
+                    let tmp_ptr = p(&self.scratch.kv_shift_tmp);
+                    let win_u32 = win as u32;
                     for kv in &self.kv_caches {
                         for buf in [&kv.k, &kv.v] {
-                            // Shift [hkv, shift_from..shift_from+keep, d] -> [hkv, 0..keep, d].
-                            // Copy row-by-row via temp or in-place (shift_from > 0, forward order safe).
+                            // Two-stage shift via disjoint staging buffer to avoid CUDA block-order
+                            // data races when [shift_from..shift_from+keep] overlaps [0..keep].
                             Self::layout_on(
                                 stream,
                                 &self.ops.copy,
                                 p(buf) + (shift_from * d as usize * 4) as u64,
-                                p(buf),
+                                tmp_ptr,
                                 [0; 2],
                                 [d, keep as u32, hkv],
                                 [d, kv_stride * d],
+                                [d, win_u32 * d],
+                            )?;
+                            Self::layout_on(
+                                stream,
+                                &self.ops.copy,
+                                tmp_ptr,
+                                p(buf),
+                                [0; 2],
+                                [d, keep as u32, hkv],
+                                [d, win_u32 * d],
                                 [d, kv_stride * d],
                             )?;
                         }
