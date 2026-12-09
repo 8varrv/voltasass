@@ -6,7 +6,10 @@ use voltasass_kernels_attn::{build_flash_attn_prefill_f32_cubin, PREFILL_BR};
 use voltasass_kernels_attn::{
     build_flash_attn_prefill_hmma_cubin, HMMA_PREFILL_BR, HMMA_PREFILL_THREADS,
 };
-use voltasass_kernels_gemm::{build_w4a16_qpn_hmma_gemm_cubin, build_w4a16_qpn_k32_hmma_cubin};
+use voltasass_kernels_gemm::{
+    build_w4a16_qpn_hmma_gemm_cubin, build_w4a16_qpn_hmma_small_m_cubin,
+    build_w4a16_qpn_k32_hmma_cubin,
+};
 
 pub(super) struct Kernels {
     pub(super) copy: CudaFunction,
@@ -16,6 +19,8 @@ pub(super) struct Kernels {
     pub(super) silu: CudaFunction,
     gem: CudaFunction,
     gem_k32: CudaFunction,
+    gem_small_m_w4: CudaFunction,
+    gem_small_m_w8: CudaFunction,
     pub(super) flash: CudaFunction,
     pub(crate) flash_hmma: Option<CudaFunction>,
     pub(super) refine: [CudaFunction; 2],
@@ -101,6 +106,21 @@ impl Kernels {
         }
     }
 
+    /// Select the optimized small-M (`M <= 8`, `N % 32 == 0`, G128 QPN) HMMA
+    /// kernel when eligible, falling back to the general HMMA kernel otherwise.
+    /// Returns `(kernel, grid_x, grid_y, block_x)`.
+    pub(super) fn small_m_for(&self, matrix: &Matrix, m: u32) -> (&CudaFunction, u32, u32, u32) {
+        if m <= 8 && matrix.n % 32 == 0 && matrix.decode.is_none() {
+            if matrix.n / 32 >= 160 && matrix.pk <= 4096 {
+                (&self.gem_small_m_w4, matrix.n / 32, 1, 128)
+            } else {
+                (&self.gem_small_m_w8, matrix.n / 32, 1, 256)
+            }
+        } else {
+            (self.gem_for(matrix), matrix.n.div_ceil(32), m.div_ceil(8), 256)
+        }
+    }
+
     pub(super) fn new(load: impl Fn((KernelManifest, Vec<u8>)) -> R<CudaFunction>) -> R<Self> {
         Ok(Self {
             copy: load(image(Op::Copy))?,
@@ -115,6 +135,8 @@ impl Kernels {
             append8: load(crate::paged_append::prefill(true))?,
             gem_k32: load(build_w4a16_qpn_k32_hmma_cubin())?,
             gem: load(build_w4a16_qpn_hmma_gemm_cubin())?,
+            gem_small_m_w4: load(build_w4a16_qpn_hmma_small_m_cubin(4, 1))?,
+            gem_small_m_w8: load(build_w4a16_qpn_hmma_small_m_cubin(8, 1))?,
             flash: load(build_flash_attn_prefill_f32_cubin())?,
             flash_hmma: load(build_flash_attn_prefill_hmma_cubin()).ok(),
             refine: [

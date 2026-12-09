@@ -54,7 +54,7 @@ fn emit_block_reduce_inv_rms(k: &mut Kernel, eps_param: usize) {
     k.ins(mov32i(26, 5), 4);
     k.ins(shf_r_hi(26, RZ, 26, 4), 5); // warp = tid >> 5
     k.ins(imad(26, 26, 6, RZ), 1); // warp * 4 (R6 = 4)
-    k.ins_wait(isetp_u32(6, Compare::Eq, 25, RZ), 6, 1 << 1);
+    k.ins_wait(isetp_u32(6, Compare::Eq, 25, RZ), 13, 1 << 1);
     k.store(sts(26, 23).pred(6, false), 0, 0, 1);
     k.ins_wait(bar_sync(), 5, 1 << 0);
 

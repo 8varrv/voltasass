@@ -392,3 +392,85 @@ fn v100_cli_suffix_and_lookahead_json_smoke() {
         println!("[CLI smoke OK] {spec:9}: {json}");
     }
 }
+
+#[test]
+fn v100_qwen3_8b_verify_latency() {
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Path::new(r"D:\SASS\models\Qwen3-8B-vpack");
+    if !dir.exists() {
+        println!("Skipping Qwen3-8B-vpack verify latency test (directory not found).");
+        return;
+    }
+    let driver = CudaDriver::load().unwrap();
+    let dev = driver.find_sm70_device().unwrap();
+    let ctx = driver.retain_primary(dev.ordinal).unwrap();
+
+    let tok = vpack_cache::load_tokenizer(dir).unwrap();
+    let prompt = tok.encode(PROMPTS[0].1);
+    let start_pos = prompt.len();
+    let capacity = start_pos + 32;
+    let opts = DecodeOptions {
+        kv_format: KvFormat::Fp16,
+        graph: true,
+    };
+    let mut model = vpack_cache::load(dir, capacity, ctx, opts).unwrap();
+    let (gen1, _) = model.generate(&prompt, 1).unwrap();
+    let first = gen1[0];
+    let mut cand = Vec::with_capacity(16);
+    let mut cur = first;
+    for step in 0..16 {
+        cand.push(cur);
+        cur = model.forward_greedy(cur, start_pos + step).unwrap();
+    }
+    model.truncate_kv(start_pos).unwrap();
+
+    // Measure single-token decode latency T_base for reference.
+    let mut base_samples = Vec::with_capacity(15);
+    for r in 0..18 {
+        model.truncate_kv(start_pos).unwrap();
+        let t0 = Instant::now();
+        let _ = model.forward_greedy(cand[0], start_pos).unwrap();
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if r >= 3 {
+            base_samples.push(ms);
+        }
+    }
+    base_samples.sort_by(f64::total_cmp);
+    let t_base = base_samples[base_samples.len() / 2];
+    println!("\n[Verify Latency] Qwen3-8B-vpack (start_pos={start_pos}, FP16 KV + Graph)");
+    println!("  T_base(M=1) = {t_base:.3} ms ({:.2} tok/s)", 1000.0 / t_base);
+
+    for m in [2usize, 4, 5, 8, 16] {
+        let batch = &cand[..m];
+        // Reference serial greedy tokens for this batch.
+        model.truncate_kv(start_pos).unwrap();
+        let mut expected = Vec::with_capacity(m);
+        for (i, &t) in batch.iter().enumerate() {
+            expected.push(model.forward_greedy(t, start_pos + i).unwrap());
+        }
+
+        let mut samples = Vec::with_capacity(15);
+        for r in 0..18 {
+            model.truncate_kv(start_pos).unwrap();
+            let t0 = Instant::now();
+            let out = model.forward_verify_batch(batch, start_pos).unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if r == 0 {
+                assert_eq!(
+                    out.greedy_tokens, expected,
+                    "verify batch M={m} greedy_tokens mismatch"
+                );
+            }
+            if r >= 3 {
+                samples.push(ms);
+            }
+        }
+        samples.sort_by(f64::total_cmp);
+        let med = samples[samples.len() / 2];
+        println!(
+            "  T_verify(M={m:2}) = {med:.3} ms ({:.2}x T_base, {:.2} tok/s @ 100% acc)",
+            med / t_base,
+            (m as f64) * 1000.0 / med
+        );
+    }
+}
