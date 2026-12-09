@@ -822,14 +822,14 @@ fn topk_choose(c: &mut Code) {
     }
 }
 
-pub(super) const TOPK_TILES: u32 = 64;
+pub(crate) const TOPK_TILES: u32 = 64;
 
 /// Exact GPU Top-K tile reducer for DFlash 2 Candidate Selector.
 /// Grid = `[TOPK_TILES, steps, 1]`, Block = `[32, 1, 1]`.
 /// Each CTA produces its exact top-`k` `(id: u32, val_bits: u32)` pairs for its
 /// strided slice of row `CtaidY`, using strict total order `(val, -id)` with
 /// `(prev_val, prev_id)` tracking so zero top-K elements can ever be missed.
-pub(super) fn topk_tiles() -> Image {
+pub(crate) fn topk_tiles() -> Image {
     let mut m = manifest(
         "dflash2_topk_tiles",
         vec![P::ptr("logits"), P::ptr("out"), P::u32("vocab"), P::u32("k")],

@@ -222,6 +222,7 @@ struct Kernels {
     paired: CudaFunction,
     down: CudaFunction,
     zero: CudaFunction,
+    topk_tiles: CudaFunction,
     attn: SplitKvD256DevLenRunner,
     splits: u32,
 }
@@ -364,6 +365,13 @@ struct DFlash2Qwen4Workspace {
     emb_streams: DeviceBuffer,
     draft_half: DeviceBuffer,
     draft_logits: DeviceBuffer,
+    draft_winners: DeviceBuffer,
+    pinned_draft_winners: voltasass_runtime::PinnedDownload,
+    topk_dev: Option<DeviceBuffer>,
+    pinned_topk: Option<voltasass_runtime::PinnedDownload>,
+    topk_k: usize,
+    pinned_proj_h: Option<voltasass_runtime::PinnedDownload>,
+    pinned_proj_h_elems: usize,
     max_cap_rows: usize,
     block_size: usize,
     target_layer_ids: Vec<usize>,
@@ -379,19 +387,47 @@ impl DFlash2Qwen4Workspace {
         tap: Qwen4DFlash2Tap,
     ) -> R<Self> {
         let num_layers = target_layer_ids.len();
+        let max_steps = block_size - 1;
         Ok(Self {
             graphs: Default::default(),
             capture_buf: ctx.alloc(max_cap_rows * num_layers * H * 4)?,
             embed_buf: ctx.alloc(block_size * H * 4)?,
             emb_step: ctx.alloc(70 * 4)?,
             emb_streams: ctx.alloc(8192 * 4)?,
-            draft_half: ctx.alloc((block_size - 1) * H * 4)?,
-            draft_logits: ctx.alloc((block_size - 1) * VOCAB * 4)?,
+            draft_half: ctx.alloc(max_steps * H * 4)?,
+            draft_logits: ctx.alloc(max_steps * VOCAB * 4)?,
+            draft_winners: ctx.alloc(max_steps * 8)?,
+            pinned_draft_winners: voltasass_runtime::PinnedDownload::new(ctx, max_steps * 8)?,
+            topk_dev: None,
+            pinned_topk: None,
+            topk_k: 0,
+            pinned_proj_h: None,
+            pinned_proj_h_elems: 0,
             max_cap_rows,
             block_size,
             target_layer_ids,
             tap,
         })
+    }
+    fn ensure_selector_buffers(
+        &mut self,
+        ctx: &CudaContext,
+        max_steps: usize,
+        top_k: usize,
+        selector_rank: usize,
+    ) -> R<()> {
+        let topk_bytes = max_steps * crate::hybrid::ops::TOPK_TILES as usize * top_k * 8;
+        if self.topk_dev.as_ref().is_none_or(|b| b.size_bytes() < topk_bytes) || self.topk_k != top_k {
+            self.topk_dev = Some(ctx.alloc(topk_bytes)?);
+            self.pinned_topk = Some(voltasass_runtime::PinnedDownload::new(ctx, topk_bytes)?);
+            self.topk_k = top_k;
+        }
+        let proj_elems = max_steps * selector_rank;
+        if self.pinned_proj_h.is_none() || self.pinned_proj_h_elems < proj_elems {
+            self.pinned_proj_h = Some(voltasass_runtime::PinnedDownload::new(ctx, proj_elems * 4)?);
+            self.pinned_proj_h_elems = proj_elems;
+        }
+        Ok(())
     }
 }
 
@@ -682,6 +718,7 @@ impl Qwen4Model {
             paired: load(build_moe_k32_n8_indexed_cubin(true))?,
             down: load(build_moe_k32_indexed_cubin(2, 1, false, true))?,
             zero: load(super::hybrid::ops::zero_state())?,
+            topk_tiles: load(super::hybrid::ops::topk_tiles())?,
             attn: ops::qsa_attention(&ctx, capacity as u32, splits)?,
             splits,
         };
@@ -2508,6 +2545,7 @@ impl Qwen4Model {
         let target_layer_ids = dcfg.target_layer_ids.clone();
         let mask_token_id = dcfg.mask_token_id;
         let selector_rank = dcfg.selector_rank;
+        let top_k = dcfg.selector_top_k;
 
         let mut batch = match self.verify_workspace.take() {
             Some(b) => b,
@@ -2538,6 +2576,9 @@ impl Qwen4Model {
             .dflash_workspace
             .take()
             .expect("Qwen4 DFlash 2 workspace allocated");
+        if use_selector {
+            dws.ensure_selector_buffers(&self.e.ctx, max_draft_tokens, top_k, selector_rank)?;
+        }
 
         let run_result = (|| -> ResultT<DFlash2Run> {
             let p = DeviceBuffer::device_ptr;
@@ -2585,8 +2626,7 @@ impl Qwen4Model {
             let mut history = ops::TokenHistory::default();
             let mut inner_run = Qwen4Run::default();
             let mut timings = DFlash2Timings::default();
-            let mut draft_logits_host = vec![0.0f32; (block_size - 1) * VOCAB];
-            let mut proj_h_host = vec![0.0f32; (block_size - 1) * selector_rank];
+            let mut proposal = Vec::with_capacity(max_draft_tokens);
 
             // 1. Prefill target and populate DFlash 2 context KV cache.
             let t_prefill = Instant::now();
@@ -2698,20 +2738,84 @@ impl Qwen4Model {
                     draft_hidden_ptr,
                     p(&dws.draft_logits),
                 )?;
-                self.e.stream.synchronize()?;
                 if profile {
+                    self.e.stream.synchronize()?;
                     timings.lm_head += t_h.elapsed();
                 }
 
-                // Phase 3: Candidate Selector (or plain argmax)
+                // Phase 3: GPU Argmax (argmax mode) or GPU topk_tiles + Pinned D2H (selector mode)
                 let t_s = Instant::now();
-                let logits_slice = &mut draft_logits_host[..k * VOCAB];
-                dws.draft_logits.copy_to(logits_slice)?;
-                if use_selector {
-                    dflash.copy_proj_h_to(&mut proj_h_host)?;
+                proposal.clear();
+                if !use_selector {
+                    let n = VOCAB as u32;
+                    let blocks = crate::argmax::blocks(n);
+                    let stride = blocks * 32;
+                    let tmp_ptr = p(&self.s.tmp);
+                    let base_logits = p(&dws.draft_logits);
+                    let base_winners = p(&dws.draft_winners);
+                    for i in 0..k {
+                        let logits_ptr = base_logits + (i * VOCAB * 4) as u64;
+                        let winner_ptr = base_winners + (i * 8) as u64;
+                        launch!(self.e, self.e.arg_tiles, blocks, 32; logits_ptr, tmp_ptr, n, stride, n.div_ceil(stride))?;
+                        launch!(self.e, self.e.arg_final, 1, 32; tmp_ptr, winner_ptr, blocks, 32u32, blocks.div_ceil(32))?;
+                    }
+                    unsafe {
+                        dws.pinned_draft_winners.enqueue_from(
+                            &dws.draft_winners,
+                            k * 8,
+                            &self.e.stream,
+                        )?;
+                    }
+                    self.e.stream.synchronize()?;
+                    let winners = unsafe { dws.pinned_draft_winners.as_slice::<u32>(2 * k) };
+                    for pair in winners.chunks_exact(2) {
+                        require((pair[0] as usize) < VOCAB, "no finite Qwen4 dflash2 draft logits")?;
+                        proposal.push(pair[0] as usize);
+                    }
+                } else {
+                    let topk_dev = dws
+                        .topk_dev
+                        .as_ref()
+                        .expect("Qwen4 dflash2 topk buffer allocated");
+                    launch_grid!(
+                        self.e,
+                        self.ops.topk_tiles,
+                        [crate::hybrid::ops::TOPK_TILES, k as u32, 1],
+                        32;
+                        p(&dws.draft_logits),
+                        p(topk_dev),
+                        VOCAB as u32,
+                        top_k as u32
+                    )?;
+                    let topk_pairs = k * crate::hybrid::ops::TOPK_TILES as usize * top_k;
+                    let proj_elems = k * selector_rank;
+                    let pinned_topk = dws
+                        .pinned_topk
+                        .as_mut()
+                        .expect("Qwen4 pinned topk buffer allocated");
+                    let pinned_proj_h = dws
+                        .pinned_proj_h
+                        .as_mut()
+                        .expect("Qwen4 pinned proj_h buffer allocated");
+                    unsafe {
+                        pinned_topk.enqueue_from(topk_dev, topk_pairs * 8, &self.e.stream)?;
+                        pinned_proj_h.enqueue_from(
+                            dflash.proj_h_buffer(),
+                            proj_elems * 4,
+                            &self.e.stream,
+                        )?;
+                    }
+                    self.e.stream.synchronize()?;
+                    let topk_u32 = unsafe { pinned_topk.as_slice::<u32>(topk_pairs * 2) };
+                    let proj_h_slice = unsafe { pinned_proj_h.as_slice::<f32>(proj_elems) };
+                    let all_cands =
+                        crate::spec_arch::dflash2::merge_topk_tiles(topk_u32, k, top_k);
+                    proposal.extend(dflash.select_candidates_from_topk(
+                        last,
+                        &all_cands,
+                        proj_h_slice,
+                    ));
                 }
-                let proposal =
-                    dflash.select_candidates(last, logits_slice, &proj_h_host, use_selector);
                 timings.selector += t_s.elapsed();
 
                 // Phase 4: Target verification (existing VerifyBatch, m = k + 1 in 2..=5)

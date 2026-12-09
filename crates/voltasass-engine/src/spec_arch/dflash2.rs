@@ -1899,6 +1899,59 @@ fn top_k_candidates(row: &[f32], k: usize) -> Vec<(usize, f32)> {
     top
 }
 
+/// Merge GPU `dflash2_topk_tiles` output (`[steps, TOPK_TILES, k, 2]` u32 words of
+/// `(id, val_bits)`) into exact descending `top_k` `(id, val)` lists per step,
+/// breaking ties by smaller token ID to match `top_k_candidates` exactly.
+pub(crate) fn merge_topk_tiles(tile_u32: &[u32], steps: usize, k: usize) -> Vec<Vec<(usize, f32)>> {
+    let per_step_pairs = crate::hybrid::ops::TOPK_TILES as usize * k;
+    let mut out = Vec::with_capacity(steps);
+    for s in 0..steps {
+        let slice = &tile_u32[s * per_step_pairs * 2..(s + 1) * per_step_pairs * 2];
+        let mut top: Vec<(usize, f32)> = Vec::with_capacity(k);
+        let mut min_val = f32::NEG_INFINITY;
+        let mut min_id = usize::MAX;
+        for pair in slice.chunks_exact(2) {
+            let id_u32 = pair[0];
+            if id_u32 == u32::MAX {
+                continue;
+            }
+            let id = id_u32 as usize;
+            let val = f32::from_bits(pair[1]);
+            if top.len() < k {
+                top.push((id, val));
+                if top.len() == k {
+                    top.sort_unstable_by(|a, b| {
+                        b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                    });
+                    let last = top[k - 1];
+                    min_id = last.0;
+                    min_val = last.1;
+                }
+            } else if val > min_val || (val == min_val && id < min_id) {
+                let mut pos = k - 1;
+                while pos > 0 {
+                    let prev = top[pos - 1];
+                    if val > prev.1 || (val == prev.1 && id < prev.0) {
+                        top[pos] = prev;
+                        pos -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                top[pos] = (id, val);
+                let last = top[k - 1];
+                min_id = last.0;
+                min_val = last.1;
+            }
+        }
+        if top.len() < k {
+            top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        }
+        out.push(top);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -18,7 +18,7 @@ use voltasass_kernels_gemm::{
     build_w4a16_qpn_k32_hmma_small_m_cubin, select_w4a16_qpn_k32_gemv_cubin, GemvLaunchConfig,
 };
 #[path = "hybrid_ops.rs"]
-pub(super) mod ops;
+pub(crate) mod ops;
 type ResultT<T> = gguf_loader::R<T>;
 const STATE: usize = 48 * 128 * 128;
 const CONV_HIST: usize = 3 * 10240;
@@ -2005,6 +2005,17 @@ impl HybridModel {
                 .as_ref()
                 .expect("dflash embed buffer allocated"));
 
+            // Pre-populate rows 1..block_size with the constant `mask_token_id` embedding once.
+            let mask_src = row(
+                &self.weights.embedding[mask_token_id / 1024],
+                mask_token_id % 1024,
+                H,
+            );
+            for i in 1..block_size {
+                let dst = embed_ptr + (i * H * 4) as u64;
+                launch!(&self.engine, self.engine.copy, (H as u32).div_ceil(128), 128; mask_src, dst, H as u32)?;
+            }
+
             let t_decode = Instant::now();
             while history.len() - prompt.len() < count {
                 let pos = history.len() - 1;
@@ -2027,14 +2038,10 @@ impl HybridModel {
                 }
                 let k = (remaining - 1).min(steps);
 
-                // Phase 1: Draft block [anchor, mask_id, ..., mask_id]
+                // Phase 1: Draft block [anchor, mask_id, ..., mask_id] (rows 1..block_size pre-filled)
                 let t_d = Instant::now();
-                for i in 0..block_size {
-                    let tok = if i == 0 { last } else { mask_token_id };
-                    let src = row(&self.weights.embedding[tok / 1024], tok % 1024, H);
-                    let dst = embed_ptr + (i * H * 4) as u64;
-                    launch!(&self.engine, self.engine.copy, (H as u32).div_ceil(128), 128; src, dst, H as u32)?;
-                }
+                let anchor_src = row(&self.weights.embedding[last / 1024], last % 1024, H);
+                launch!(&self.engine, self.engine.copy, (H as u32).div_ceil(128), 128; anchor_src, embed_ptr, H as u32)?;
                 let (draft_hidden_ptr, _proj_h_ptr) =
                     dflash.draft_block_hidden(&self.engine.stream, embed_ptr, pos)?;
                 if profile {
@@ -2111,7 +2118,8 @@ impl HybridModel {
                     self.engine.stream.synchronize()?;
                     let topk_u32 = unsafe { pinned_topk.as_slice::<u32>(topk_pairs * 2) };
                     let proj_h_slice = unsafe { pinned_proj_h.as_slice::<f32>(proj_elems) };
-                    let all_cands = merge_topk_tiles(topk_u32, steps, top_k);
+                    let all_cands =
+                        crate::spec_arch::dflash2::merge_topk_tiles(topk_u32, steps, top_k);
                     full_draft.extend(dflash.select_candidates_from_topk(
                         last,
                         &all_cands,
@@ -2218,57 +2226,4 @@ impl HybridModel {
         self.verify_ws = Some(ws);
         res
     }
-}
-
-/// Merge GPU `dflash2_topk_tiles` output (`[steps, TOPK_TILES, k, 2]` u32 words of
-/// `(id, val_bits)`) into exact descending `top_k` `(id, val)` lists per step,
-/// breaking ties by smaller token ID to match `top_k_candidates` exactly.
-fn merge_topk_tiles(tile_u32: &[u32], steps: usize, k: usize) -> Vec<Vec<(usize, f32)>> {
-    let per_step_pairs = ops::TOPK_TILES as usize * k;
-    let mut out = Vec::with_capacity(steps);
-    for s in 0..steps {
-        let slice = &tile_u32[s * per_step_pairs * 2..(s + 1) * per_step_pairs * 2];
-        let mut top: Vec<(usize, f32)> = Vec::with_capacity(k);
-        let mut min_val = f32::NEG_INFINITY;
-        let mut min_id = usize::MAX;
-        for pair in slice.chunks_exact(2) {
-            let id_u32 = pair[0];
-            if id_u32 == u32::MAX {
-                continue;
-            }
-            let id = id_u32 as usize;
-            let val = f32::from_bits(pair[1]);
-            if top.len() < k {
-                top.push((id, val));
-                if top.len() == k {
-                    top.sort_unstable_by(|a, b| {
-                        b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
-                    });
-                    let last = top[k - 1];
-                    min_id = last.0;
-                    min_val = last.1;
-                }
-            } else if val > min_val || (val == min_val && id < min_id) {
-                let mut pos = k - 1;
-                while pos > 0 {
-                    let prev = top[pos - 1];
-                    if val > prev.1 || (val == prev.1 && id < prev.0) {
-                        top[pos] = prev;
-                        pos -= 1;
-                    } else {
-                        break;
-                    }
-                }
-                top[pos] = (id, val);
-                let last = top[k - 1];
-                min_id = last.0;
-                min_val = last.1;
-            }
-        }
-        if top.len() < k {
-            top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        }
-        out.push(top);
-    }
-    out
 }
