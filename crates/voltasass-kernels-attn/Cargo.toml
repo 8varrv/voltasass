@@ -7,4 +7,6 @@ edition.workspace = true
 voltasass-core = { path = "../voltasass-core" }
 voltasass-toolchain = { path = "../voltasass-toolchain" }
 voltasass-runtime = { path = "../voltasass-runtime" }
+
+[dev-dependencies]
 voltasass-verify = { path = "../voltasass-verify" }

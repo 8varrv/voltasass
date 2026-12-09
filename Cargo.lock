@@ -9,7 +9,6 @@ dependencies = [
  "voltasass-core",
  "voltasass-runtime",
  "voltasass-toolchain",
- "voltasass-verify",
 ]
 
 [[package]]

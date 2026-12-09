@@ -8,4 +8,6 @@ voltasass-core = { path = "../voltasass-core" }
 voltasass-toolchain = { path = "../voltasass-toolchain" }
 voltasass-pack = { path = "../voltasass-pack" }
 voltasass-runtime = { path = "../voltasass-runtime" }
+
+[dev-dependencies]
 voltasass-verify = { path = "../voltasass-verify" }
