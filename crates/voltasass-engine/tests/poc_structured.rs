@@ -2,7 +2,7 @@ use voltasass_engine::structured;
 
 use std::collections::BTreeMap;
 use structured::{
-    parse_json, AdvancedSamplerConfig, AdvancedSamplerState, BeamSearchDecoder, GbnfGrammar,
+    parse_json, AdvancedSamplerConfig, AdvancedSamplerState, GbnfGrammar,
     JsonSchema, JsonSchemaConstraint, JsonValue, LogitConstraint, ParsedToolCall, ReasoningParser,
     RegexConstraint, ToolCallParser,
 };
@@ -492,63 +492,6 @@ fn test_mirostat_v2_state_update() {
         state.mirostat_mu
     );
     println!("[PASS] Mirostat v2 verified");
-}
-
-#[test]
-fn test_beam_search_decoder() {
-    let eos = 0usize;
-
-    // Length penalty = 0.0 (no length normalization) vs 1.5 (favors longer sequences)
-    let mut short_pref = BeamSearchDecoder::new(2, 0.0, eos);
-    // Step 1: token 1 (-0.5) vs token 2 (-0.8)
-    short_pref.step(&[&[-10.0, 2.0, 1.7, -10.0]]).unwrap();
-    assert_eq!(short_pref.active_beams().len(), 2);
-
-    // Step 2:
-    // Beam A ([1]): EOS (0) with high logit -> finishes at len 2
-    // Beam B ([2]): token 3 with high logit -> continues
-    short_pref
-        .step(&[
-            &[3.0, -10.0, -10.0, -10.0], // Beam [1] -> EOS
-            &[-10.0, -10.0, -10.0, 3.0], // Beam [2] -> token 3
-        ])
-        .unwrap();
-    assert_eq!(short_pref.finished_beams().len(), 1);
-    assert_eq!(short_pref.finished_beams()[0].tokens, vec![1, 0]);
-    assert!(!short_pref.is_done());
-
-    // Step 3: remaining active beam(s) emit EOS
-    let n_active = short_pref.active_beams().len();
-    let eos_logits = [5.0f32, -10.0, -10.0, -10.0];
-    let batch: Vec<&[f32]> = vec![&eos_logits; n_active];
-    short_pref.step(&batch).unwrap();
-
-    let best = short_pref.best_hypotheses();
-    assert!(!best.is_empty());
-    assert!(best[0].finished);
-    assert_eq!(best[0].tokens, vec![1, 0]);
-
-    // Now test length_penalty > 0 where a slightly lower raw logprob longer sequence wins
-    let mut long_pref = BeamSearchDecoder::new(2, 1.5, eos);
-    long_pref.step(&[&[-10.0, 2.0, 1.9, -10.0]]).unwrap();
-    long_pref
-        .step(&[
-            &[2.0, -10.0, -10.0, -10.0], // [1, 0] finishes early
-            &[-10.0, -10.0, -10.0, 4.0], // [2, 3] continues with very high prob
-        ])
-        .unwrap();
-    let n_act = long_pref.active_beams().len();
-    let cont_logits = [-10.0f32, -10.0, -10.0, 4.0];
-    let batch2: Vec<&[f32]> = vec![&cont_logits; n_act];
-    long_pref.step(&batch2).unwrap();
-    let n_act2 = long_pref.active_beams().len();
-    let finish_logits = [4.0f32, -10.0, -10.0, -10.0];
-    let batch3: Vec<&[f32]> = vec![&finish_logits; n_act2];
-    long_pref.step(&batch3).unwrap();
-
-    let best_long = long_pref.best_hypotheses();
-    assert_eq!(best_long[0].tokens, vec![2, 3, 3, 0]);
-    println!("[PASS] BeamSearchDecoder (width, length_penalty, EOS management) verified");
 }
 
 #[test]

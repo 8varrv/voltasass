@@ -8,7 +8,9 @@ use voltasass_kernels_attn::{
     build_gqa_decode_paged_int8_gqa4_devpos_stage1_cubin,
     build_gqa_decode_paged_int8_gqa4_stage1_cubin, build_gqa_decode_paged_int8_stage1_cubin,
     build_gqa_decode_splitkv_merge_devpos_f32_cubin, build_gqa_decode_splitkv_merge_f32_cubin,
-    build_gqa_decode_splitkv_stage1_f32_cubin, SplitKvDecode,
+    build_gqa_decode_splitkv_stage1_f32_cubin,
+    paged_q4::{build_gqa_decode_paged_q4_g64_stage1_cubin, build_paged_append_q4_g64_cubin},
+    SplitKvDecode,
 };
 use voltasass_kernels_gemm::{
     build_w4a16_qpn_k32_gemv_add_cubin, build_w4a16_qpn_paired_swiglu_cubin,
@@ -277,8 +279,10 @@ pub enum KvFormat {
     Fp32,
     Fp16,
     Int8,
+    Q4,
 }
 struct Pages {
+    format: KvFormat,
     table: DeviceBuffer,
     scales: Option<(DeviceBuffer, DeviceBuffer)>,
     work: Rc<DeviceBuffer>,
@@ -463,6 +467,7 @@ pub struct DecodeEngine {
     arg_final: CudaFunction,
     append16: CudaFunction,
     append8: CudaFunction,
+    append_q4: CudaFunction,
     append16_devpos: CudaFunction,
     eager_prep_norm: CudaFunction,
     eager_prep_plain: CudaFunction,
@@ -472,6 +477,7 @@ pub struct DecodeEngine {
     append8_devpos: CudaFunction,
     paged16: CudaFunction,
     paged8: CudaFunction,
+    paged_q4: CudaFunction,
     paged16_gqa4: CudaFunction,
     paged8_gqa4: CudaFunction,
     paged16_devpos: CudaFunction,
@@ -590,10 +596,12 @@ impl DecodeEngine {
             arg_final: load(crate::argmax::image(true))?,
             append16: load(crate::paged_append::image(false))?,
             append8: load(crate::paged_append::image(true))?,
+            append_q4: load(build_paged_append_q4_g64_cubin())?,
             append16_devpos: load(crate::paged_append::devpos(false))?,
             append8_devpos: load(crate::paged_append::devpos(true))?,
             paged16: load(build_gqa_decode_paged_fp16_stage1_cubin())?,
             paged8: load(build_gqa_decode_paged_int8_stage1_cubin())?,
+            paged_q4: load(build_gqa_decode_paged_q4_g64_stage1_cubin())?,
             paged16_gqa4: load(build_gqa_decode_paged_fp16_gqa4_stage1_cubin())?,
             paged8_gqa4: load(build_gqa_decode_paged_int8_gqa4_stage1_cubin())?,
             // SAFETY: workspace emitter with the fixed first-page FP16 ABI.
@@ -628,6 +636,15 @@ impl DecodeEngine {
         c: ModelConfig,
         w: &PackedLayerWeights,
         capacity: usize,
+    ) -> R<GpuLayer<'_>> {
+        self.layer_with_options(c, w, capacity, DecodeOptions::default())
+    }
+    pub fn layer_with_options(
+        &self,
+        c: ModelConfig,
+        w: &PackedLayerWeights,
+        capacity: usize,
+        opts: DecodeOptions,
     ) -> R<GpuLayer<'_>> {
         c.validate()?;
         let (h, i, kv) = (c.hidden_size, c.intermediate_size, c.kv_width());
@@ -668,7 +685,7 @@ impl DecodeEngine {
         };
         Ok(GpuLayer {
             e: self,
-            state: self.resident(c, weights, capacity, DecodeOptions::default())?,
+            state: self.resident(c, weights, capacity, opts)?,
         })
     }
     pub(crate) fn resident(
@@ -715,6 +732,7 @@ impl DecodeEngine {
             KvFormat::Fp32 => capacity * kv * 4,
             KvFormat::Fp16 => pages * 128 * kv * 2,
             KvFormat::Int8 => pages * 128 * kv,
+            KvFormat::Q4 => pages * 128 * c.num_kv_heads * 64,
         };
         let shape = ScratchShape { model: c, capacity, rotary_dim, scaling, paged: !fp32 };
         let cached = self.scratch.borrow().as_ref()
@@ -776,8 +794,9 @@ impl DecodeEngine {
                 None
             } else {
                 Some(Pages {
+                    format: opts.kv_format,
                     table: upload(ctx, &(0..pages as u32).collect::<Vec<_>>())?,
-                    scales: if opts.kv_format == KvFormat::Int8 {
+                    scales: if matches!(opts.kv_format, KvFormat::Int8 | KvFormat::Q4) {
                         let bytes = pages * 128 * c.num_kv_heads * 4;
                         Some((ctx.alloc(bytes)?, ctx.alloc(bytes)?))
                     } else {
@@ -1139,19 +1158,30 @@ pub(crate) fn run_resident(
             }
         );
         if let Some(pg) = &s.paged {
-            // Single-sequence identity page table, allocated once. Only slot and
-            // physical-page base change; the head stride is always 128 tokens.
-            let row = (pos / 128 * c.num_kv_heads * 128 + pos % 128) as u64;
-            if let Some((ks, vs)) = &pg.scales {
+            if pg.format == KvFormat::Q4 {
+                let (ks, vs) = pg.scales.as_ref().expect("Q4 paged scales");
                 stage!(
                     5,
-                    launch!(e,e.append8,hk,32;k,v,p(&s.k)+row*128,p(&s.v)+row*128,p(ks)+row*4,p(vs)+row*4)
+                    launch!(
+                        e, e.append_q4, hk, 32;
+                        k, v, p(&s.k), p(&s.v), p(ks), p(vs), p(&pg.table), hk, pos as u32
+                    )
                 );
             } else {
-                stage!(
-                    5,
-                    launch!(e,e.append16,hk,32;k,v,p(&s.k)+row*256,p(&s.v)+row*256)
-                );
+                // Single-sequence identity page table, allocated once. Only slot and
+                // physical-page base change; the head stride is always 128 tokens.
+                let row = (pos / 128 * c.num_kv_heads * 128 + pos % 128) as u64;
+                if let Some((ks, vs)) = &pg.scales {
+                    stage!(
+                        5,
+                        launch!(e,e.append8,hk,32;k,v,p(&s.k)+row*128,p(&s.v)+row*128,p(ks)+row*4,p(vs)+row*4)
+                    );
+                } else {
+                    stage!(
+                        5,
+                        launch!(e,e.append16,hk,32;k,v,p(&s.k)+row*256,p(&s.v)+row*256)
+                    );
+                }
             }
         } else if d == 256 {
             for (src, dst) in [(k,p(&s.k)),(v,p(&s.v))] {
@@ -1186,7 +1216,15 @@ pub(crate) fn run_resident(
             let splits = seq.div_ceil(128);
             let tail = seq - (splits - 1) * 128;
             let group = hq / hk;
-            if group >= 2 {
+            if pg.format == KvFormat::Q4 {
+                let (ks, vs) = pg.scales.as_ref().expect("Q4 paged scales");
+                let gx = hk * group.div_ceil(4);
+                launch_grid!(
+                    e, e.paged_q4, [gx, splits, 1], 128;
+                    q, p(&s.k), p(&s.v), p(&pg.table), p(ks), p(vs), p(&pg.work),
+                    group, hk, splits, tail, scale
+                )?;
+            } else if group >= 2 {
                 let gx = hk * group.div_ceil(4);
                 if let Some((ks, vs)) = &pg.scales {
                     launch_grid!(e,e.paged8_gqa4,[gx,splits,1],128;q,p(&s.k),p(&s.v),p(&pg.table),p(ks),p(vs),p(&pg.work),group,hk,splits,tail,scale)?;
@@ -1266,6 +1304,10 @@ pub(crate) fn run_resident_devpos(
         .paged
         .as_ref()
         .ok_or(RuntimeError::InvalidArg("devpos graph requires paged KV"))?;
+    require(
+        pg.format != KvFormat::Q4,
+        "devpos graph does not support Q4 paged KV",
+    )?;
     let p = DeviceBuffer::device_ptr;
     let (h, d, hq, hk) = (
         c.hidden_size as u32,

@@ -2,7 +2,9 @@
 //! an exclusive Session. Keep LRU order separately from the engine token ledger.
 use crate::openai::{generate, Backend, Job, MeteredTokenizer};
 use std::sync::{mpsc::Receiver, Arc, Mutex};
-use voltasass_engine::{QwenModel, Session};
+use voltasass_engine::{
+    hybrid::HybridModel, qwen4::Qwen4Model, QwenModel, Session, SpeculativeMethod,
+};
 
 use std::fmt::Write;
 use std::time::Instant;
@@ -289,6 +291,215 @@ impl SessionSnapshotLayout {
     }
 }
 
+const GGUF_VOCAB_SIZE: usize = 248320;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GgufBackendKind {
+    Hybrid,
+    Qwen4,
+}
+
+impl GgufBackendKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hybrid => "hybrid",
+            Self::Qwen4 => "qwen4",
+        }
+    }
+
+    pub fn default_capacity(self) -> usize {
+        match self {
+            Self::Hybrid => 4096,
+            Self::Qwen4 => 2048,
+        }
+    }
+}
+
+/// Dispatch a GGUF file's `general.architecture` metadata to the matching backend.
+pub fn resolve_gguf_backend(architecture: Option<&str>) -> GgufBackendKind {
+    match architecture {
+        Some("qwen4exp") => GgufBackendKind::Qwen4,
+        _ => GgufBackendKind::Hybrid,
+    }
+}
+
+pub enum ModelBackend {
+    Dense {
+        primary: QwenModel,
+        others: Vec<QwenModel>,
+        warm_tokens: Option<Vec<usize>>,
+    },
+    Hybrid(Box<HybridModel>),
+    Qwen4 {
+        model: Box<Qwen4Model>,
+        spec_method: SpeculativeMethod,
+    },
+}
+
+impl ModelBackend {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Dense { .. } => "dense",
+            Self::Hybrid(_) => "hybrid",
+            Self::Qwen4 { .. } => "qwen4",
+        }
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        match self {
+            Self::Dense { primary, .. } => primary.config().vocab_size,
+            Self::Hybrid(model) => model.vocab_size(),
+            Self::Qwen4 { .. } => GGUF_VOCAB_SIZE,
+        }
+    }
+}
+
+pub fn run_backend(
+    backend: &mut ModelBackend,
+    tok: MeteredTokenizer,
+    jobs: Receiver<Job>,
+    name: &str,
+    capacity: usize,
+    metrics: Arc<Mutex<Metrics>>,
+    spec_enabled: bool,
+    draft_tokens: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match backend {
+        ModelBackend::Dense {
+            primary,
+            others,
+            warm_tokens,
+        } => run(
+            primary,
+            others,
+            tok,
+            jobs,
+            name,
+            capacity,
+            metrics,
+            spec_enabled,
+            draft_tokens,
+            warm_tokens.take(),
+        ),
+        ModelBackend::Hybrid(model) => {
+            let vocab = model.vocab_size();
+            for (serial, mut job) in jobs.into_iter().enumerate() {
+                if !metrics
+                    .lock()
+                    .unwrap()
+                    .scheduler
+                    .start_session(job.ticket.id)
+                {
+                    continue;
+                }
+                if job.ticket.timed_out() {
+                    let result = crate::http::error_with_headers(
+                        &mut job.conn,
+                        "408 Request Timeout",
+                        "inference deadline expired",
+                        &job.request.cors_headers,
+                    );
+                    let _ = job.done.send(result);
+                    continue;
+                }
+                if !job.request.visual_embeddings.is_empty() {
+                    let result = crate::http::error_with_headers(
+                        &mut job.conn,
+                        "400 Bad Request",
+                        "multimodal image inputs are not supported with GGUF Hybrid models; use --model DIR with --mmproj",
+                        &job.request.cors_headers,
+                    );
+                    let _ = job.done.send(result);
+                    continue;
+                }
+                let ids = match job.request.encode(name, capacity, vocab, &tok) {
+                    Ok(ids) => ids,
+                    Err((status, message)) => {
+                        let result = crate::http::error_with_headers(
+                            &mut job.conn,
+                            status,
+                            message,
+                            &job.request.cors_headers,
+                        );
+                        let _ = job.done.send(result);
+                        continue;
+                    }
+                };
+                let done = job.done.clone();
+                let result = generate(
+                    job,
+                    Backend::Hybrid(model),
+                    &ids,
+                    &metrics,
+                    &tok,
+                    name,
+                    serial as u64,
+                );
+                let _ = done.send(result);
+            }
+            Ok(())
+        }
+        ModelBackend::Qwen4 { model, spec_method } => {
+            let vocab = GGUF_VOCAB_SIZE;
+            for (serial, mut job) in jobs.into_iter().enumerate() {
+                if !metrics
+                    .lock()
+                    .unwrap()
+                    .scheduler
+                    .start_session(job.ticket.id)
+                {
+                    continue;
+                }
+                if job.ticket.timed_out() {
+                    let result = crate::http::error_with_headers(
+                        &mut job.conn,
+                        "408 Request Timeout",
+                        "inference deadline expired",
+                        &job.request.cors_headers,
+                    );
+                    let _ = job.done.send(result);
+                    continue;
+                }
+                if !job.request.visual_embeddings.is_empty() {
+                    let result = crate::http::error_with_headers(
+                        &mut job.conn,
+                        "400 Bad Request",
+                        "multimodal image inputs are not supported with GGUF Qwen4 models; use --model DIR with --mmproj",
+                        &job.request.cors_headers,
+                    );
+                    let _ = job.done.send(result);
+                    continue;
+                }
+                let ids = match job.request.encode(name, capacity, vocab, &tok) {
+                    Ok(ids) => ids,
+                    Err((status, message)) => {
+                        let result = crate::http::error_with_headers(
+                            &mut job.conn,
+                            status,
+                            message,
+                            &job.request.cors_headers,
+                        );
+                        let _ = job.done.send(result);
+                        continue;
+                    }
+                };
+                let done = job.done.clone();
+                let result = generate(
+                    job,
+                    Backend::Qwen4(model, *spec_method),
+                    &ids,
+                    &metrics,
+                    &tok,
+                    name,
+                    serial as u64,
+                );
+                let _ = done.send(result);
+            }
+            Ok(())
+        }
+    }
+}
+
 pub(crate) fn run(
     model: &mut QwenModel,
     others: &mut [QwenModel],
@@ -305,6 +516,10 @@ pub(crate) fn run(
     let mut slots: Vec<_> = others.iter_mut().map(|m| Session::new(m, &tok)).collect();
     let mut last_used = vec![0u64; slots.len() + 1];
     let mut jobs = jobs.into_iter().enumerate();
+    enum DirectDispatch {
+        Ngram,
+        Multimodal,
+    }
     loop {
         let mut primary = Session::new(model, &tok);
         if let Some(tokens) = warm_tokens.take().filter(|t| !t.is_empty()) {
@@ -319,7 +534,7 @@ pub(crate) fn run(
                 |_| true,
             )?;
         }
-        let (serial, job, ids) = loop {
+        let (serial, job, ids, dispatch) = loop {
             let Some((serial, mut job)) = jobs.next() else {
                 return Ok(());
             };
@@ -332,10 +547,11 @@ pub(crate) fn run(
                 continue;
             }
             if job.ticket.timed_out() {
-                let result = crate::http::error(
+                let result = crate::http::error_with_headers(
                     &mut job.conn,
                     "408 Request Timeout",
                     "inference deadline expired",
+                    &job.request.cors_headers,
                 );
                 let _ = job.done.send(result);
                 continue;
@@ -343,13 +559,21 @@ pub(crate) fn run(
             let ids = match job.request.encode(name, capacity, vocab, &tok) {
                 Ok(ids) => ids,
                 Err((status, message)) => {
-                    let result = crate::http::error(&mut job.conn, status, message);
+                    let result = crate::http::error_with_headers(
+                        &mut job.conn,
+                        status,
+                        message,
+                        &job.request.cors_headers,
+                    );
                     let _ = job.done.send(result);
                     continue;
                 }
             };
+            if !job.request.visual_embeddings.is_empty() {
+                break (serial, job, ids, DirectDispatch::Multimodal);
+            }
             if job.request.use_speculative(spec_enabled) {
-                break (serial, job, ids);
+                break (serial, job, ids, DirectDispatch::Ngram);
             }
             let index = std::iter::once(primary.committed_tokens())
                 .chain(slots.iter().map(Session::committed_tokens))
@@ -385,14 +609,18 @@ pub(crate) fn run(
                 occupied as f64 / (capacity as f64 * (slots.len() + 1) as f64);
             let _ = done.send(result);
         };
-        // Direct speculative generation overwrites this model's KV. End its
-        // Session borrow and start with an empty ledger on the next iteration.
+        // Direct speculative or multimodal generation overwrites this model's KV.
+        // End its Session borrow and start with an empty ledger on the next iteration.
         drop(primary);
         last_used[0] = 0;
         let done = job.done.clone();
+        let backend = match dispatch {
+            DirectDispatch::Ngram => Backend::Ngram(model, draft_tokens),
+            DirectDispatch::Multimodal => Backend::Multimodal(model),
+        };
         let result = generate(
             job,
-            Backend::Ngram(model, draft_tokens),
+            backend,
             &ids,
             &metrics,
             &tok,

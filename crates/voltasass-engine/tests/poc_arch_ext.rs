@@ -5,9 +5,8 @@ use std::sync::Mutex;
 
 use arch_ext::{
     build_lora_down_f32_cubin, build_lora_up_add_f32_cubin, build_softcap_f32_cubin, softcap_f32,
-    softcap_f64_ref, GpuLoraRunner, GpuSoftcapRunner, KvQuantMode, KvQuantQ4G64, LongRopeScaling,
-    LoraAdapter, MlaConfig, MlaKvCache, MlaLayer, MultiLoraRegistry, YarnRopeScaling,
-    KV_Q4_GROUP_SIZE,
+    softcap_f64_ref, GpuLoraRunner, GpuSoftcapRunner, LongRopeScaling, LoraAdapter,
+    YarnRopeScaling,
 };
 use voltasass_runtime::{CudaContext, CudaDriver, CudaStream};
 use voltasass_verify::error_report;
@@ -182,12 +181,6 @@ fn test_v100_multi_lora_accuracy_and_latency() {
     )
     .expect("valid adapter_b");
 
-    let mut registry = MultiLoraRegistry::new();
-    assert!(registry.is_empty());
-    registry.register(adapter_a.clone());
-    registry.register(adapter_b.clone());
-    assert_eq!(registry.len(), 2);
-
     let x = synthetic_vec(in_dim, 0x303, 0.5);
     let y_base = synthetic_vec(out_dim, 0x404, 0.5);
 
@@ -200,12 +193,11 @@ fn test_v100_multi_lora_accuracy_and_latency() {
         .expect("upload adapter_b failed");
 
     let mut outputs = Vec::new();
-    for id in ["adapter_code", "adapter_math"] {
-        registry.activate(id).expect("registry activate");
+    for (id, adapter) in [("adapter_code", &adapter_a), ("adapter_math", &adapter_b)] {
         runner.activate(id).expect("gpu activate");
 
-        let ref_f64 = registry
-            .apply_active_cpu_f64(&x, &y_base)
+        let ref_f64 = adapter
+            .apply_cpu_f64(&x, &y_base)
             .expect("cpu f64 ref");
         let (gpu_f32, avg_us) = runner
             .run_and_benchmark(&stream, &x, &y_base, 20, 200)
@@ -233,8 +225,6 @@ fn test_v100_multi_lora_accuracy_and_latency() {
         diff.l2_rel
     );
 
-    assert!(registry.unregister("adapter_code").is_some());
-    assert_eq!(registry.len(), 1);
 }
 
 #[test]
@@ -283,88 +273,6 @@ fn test_v100_softcap_accuracy_and_latency() {
             "softcap(-1e4) must saturate to -cap"
         );
     }
-}
-
-#[test]
-fn test_mla_standard_vs_absorbed_and_compression() {
-    let cfg = MlaConfig {
-        d_model: 192,
-        num_heads: 6,
-        q_lora_rank: 64,
-        kv_lora_rank: 48,
-        qk_nope_head_dim: 24,
-        qk_rope_head_dim: 16,
-        v_head_dim: 24,
-        rope_theta: 10000.0,
-    };
-    let layer = MlaLayer::new_synthetic(cfg.clone(), 0xD335_E303);
-    let mut cache = MlaKvCache::new();
-    assert!(cache.is_empty());
-
-    let seq_len = 16usize;
-    for pos in 0..seq_len {
-        let tok = synthetic_vec(cfg.d_model, 0x900 + pos as u64, 0.5);
-        layer.append_kv(&tok, pos, &mut cache).unwrap();
-    }
-    assert_eq!(cache.len(), seq_len);
-    let mut decoder = arch_ext::MlaDecoder::new(layer.clone()).unwrap();
-    let sample = synthetic_vec(cfg.d_model, 7, 0.5);
-    let first = decoder.decode(&sample).unwrap();
-    assert!(decoder.decode(&[]).is_err());
-    assert_eq!(decoder.len(), 1);
-    decoder.truncate(0);
-    assert_eq!(decoder.decode(&sample).unwrap(), first);
-    let mut corrupt = layer.clone();
-    corrupt.w_o.pop();
-    assert!(arch_ext::MlaDecoder::new(corrupt).is_err());
-
-    let q_tok = synthetic_vec(cfg.d_model, 0x9FF, 0.5);
-    let out_std = layer.forward_standard(&q_tok, seq_len - 1, &cache);
-    let out_abs = layer.forward_absorbed(&q_tok, seq_len - 1, &cache);
-
-    let rep = error_report(&to_f64(&out_std), &to_f64(&out_abs));
-    println!(
-        "[MLA Standard vs Absorbed] l2_rel={:.6e}, max_abs={:.6e}, non_finite={}, ratio_vs_mha={:.2}x, ratio_vs_gqa2={:.2}x",
-        rep.l2_rel,
-        rep.max_abs,
-        rep.non_finite_count,
-        cfg.kv_compression_ratio_vs_mha(),
-        cfg.kv_compression_ratio_vs_gqa(2),
-    );
-    assert_eq!(rep.non_finite_count, 0);
-    assert!(
-        rep.l2_rel <= 1e-4,
-        "MLA standard vs absorbed mismatch: l2_rel={:.6e}",
-        rep.l2_rel
-    );
-    assert!(cfg.kv_compression_ratio_vs_mha() > 5.0);
-
-    // DeepSeek-V3 production dimensions KV cache compression verification
-    let dsv3 = MlaConfig {
-        d_model: 7168,
-        num_heads: 128,
-        q_lora_rank: 1536,
-        kv_lora_rank: 512,
-        qk_nope_head_dim: 128,
-        qk_rope_head_dim: 64,
-        v_head_dim: 128,
-        rope_theta: 10000.0,
-    };
-    let ratio_mha = dsv3.kv_compression_ratio_vs_mha();
-    let ratio_gqa8 = dsv3.kv_compression_ratio_vs_gqa(8);
-    println!(
-        "[MLA DeepSeek-V3 spec] kv_elems/tok={} vs MHA={} ({:.2}x compression), vs GQA-8={} ({:.2}x compression)",
-        dsv3.mla_kv_elements_per_token(),
-        dsv3.mha_kv_elements_per_token(),
-        ratio_mha,
-        dsv3.gqa_kv_elements_per_token(8),
-        ratio_gqa8,
-    );
-    assert!(ratio_mha > 70.0, "DeepSeek-V3 MLA should exceed 70x vs MHA");
-    assert!(
-        ratio_gqa8 > 4.0,
-        "DeepSeek-V3 MLA should exceed 4x vs GQA-8"
-    );
 }
 
 #[test]
@@ -450,110 +358,6 @@ fn test_yarn_and_longrope_scaling() {
 }
 
 #[test]
-fn test_kv_quant_q4_g64_compression_and_attention_accuracy() {
-    assert_eq!(KV_Q4_GROUP_SIZE, 64);
-    let seq_len = 1024usize;
-    let head_dim = 128usize;
-
-    let q = synthetic_vec(head_dim, 0xA01, 1.0);
-    // Include realistic asymmetric channel bias in K/V to test both Q4_0-G64 and KIVI-G64
-    let k: Vec<f32> = synthetic_vec(seq_len * head_dim, 0xA02, 0.8)
-        .into_iter()
-        .map(|v| v + 0.35)
-        .collect();
-    let v: Vec<f32> = synthetic_vec(seq_len * head_dim, 0xA03, 0.8)
-        .into_iter()
-        .map(|v| v - 0.25)
-        .collect();
-
-    let attn_ref = KvQuantQ4G64::attention_ref_f64(&q, &k, &v, seq_len, head_dim);
-
-    let mut asym_err = 0.0f64;
-    let mut sym_err = 0.0f64;
-    for mode in [KvQuantMode::Symmetric, KvQuantMode::Asymmetric] {
-        let k_q = KvQuantQ4G64::try_quantize(&k, mode).unwrap();
-        let v_q = KvQuantQ4G64::quantize(&v, mode);
-
-        let ratio_fp32 = k_q.compression_ratio_vs_fp32();
-        let ratio_fp16 = k_q.compression_ratio_vs_fp16();
-        let k_deq_rep = error_report(&to_f64(&k), &to_f64(&k_q.dequantize().unwrap()));
-        let attn_q = KvQuantQ4G64::attention(&q, &k_q, &v_q).unwrap();
-        let oracle = KvQuantQ4G64::attention_quant_f64(&q, &k_q, &v_q, seq_len, head_dim).unwrap();
-        assert!(oracle
-            .iter()
-            .zip(&attn_q)
-            .all(|(a, b)| (a - b).abs() < 1e-12));
-        let attn_rep = error_report(&attn_ref, &attn_q);
-
-        println!(
-            "[KvQuantQ4G64 {:?} S={} D={}] bytes={} (vs FP32={:.2}x, vs FP16={:.2}x), K_deq l2_rel={:.4e}, Attn l2_rel={:.4e}, non_finite={}",
-            mode,
-            seq_len,
-            head_dim,
-            k_q.storage_bytes(),
-            ratio_fp32,
-            ratio_fp16,
-            k_deq_rep.l2_rel,
-            attn_rep.l2_rel,
-            attn_rep.non_finite_count,
-        );
-
-        assert_eq!(attn_rep.non_finite_count, 0);
-        match mode {
-            KvQuantMode::Symmetric => {
-                assert!(ratio_fp32 > 7.5 && ratio_fp32 < 7.6);
-                assert!(ratio_fp16 > 3.7 && ratio_fp16 < 3.8);
-                sym_err = attn_rep.l2_rel;
-            }
-            KvQuantMode::Asymmetric => {
-                assert!(ratio_fp32 > 7.1 && ratio_fp32 < 7.2);
-                assert!(ratio_fp16 > 3.5 && ratio_fp16 < 3.6);
-                asym_err = attn_rep.l2_rel;
-            }
-        }
-        assert!(
-            attn_rep.l2_rel < 0.05,
-            "4-bit KV attention l2_rel unexpectedly large: {:.4e}",
-            attn_rep.l2_rel
-        );
-    }
-
-    assert!(
-        asym_err <= sym_err,
-        "Asymmetric KIVI-G64 ({:.4e}) should match or outperform Symmetric Q4_0-G64 ({:.4e}) on biased KV",
-        asym_err,
-        sym_err
-    );
-}
-
-#[test]
-fn q4_partial_groups_and_invalid_metadata() {
-    for mode in [KvQuantMode::Symmetric, KvQuantMode::Asymmetric] {
-        for n in [0, 1, 63, 64, 65] {
-            let packed = KvQuantQ4G64::try_quantize(&vec![2.; n], mode).unwrap();
-            let decoded = packed.dequantize().unwrap();
-            assert_eq!(decoded.len(), n);
-            assert!(decoded.iter().all(|x| (x - 2.).abs() < 0.002));
-        }
-        assert!(KvQuantQ4G64::try_quantize(&[f32::INFINITY], mode).is_err());
-        assert!(KvQuantQ4G64::try_quantize(&[f32::MAX], mode).is_err());
-        let mut packed = KvQuantQ4G64::quantize(&[0.; 65], mode);
-        packed.packed.pop();
-        assert!(packed.dequantize().is_err());
-        packed.packed.push(0);
-        packed.scales_f16.pop();
-        assert!(packed.dequantize().is_err());
-        packed.scales_f16.push(0);
-        if mode == KvQuantMode::Asymmetric {
-            packed.zeros_f16.pop();
-        } else {
-            packed.zeros_f16.push(0);
-        }
-        assert!(packed.dequantize().is_err());
-    }
-}
-
-#[test]
 fn architecture_options_from_checkpoint() {
     use voltasass_engine::{model::ExtendedRope, QwenConfig};
     let path = std::env::temp_dir().join(format!("arch_ext_config_{}.json", std::process::id()));
@@ -598,86 +402,6 @@ fn architecture_options_from_checkpoint() {
         assert!(load(&format!(r#""original_max_position_embeddings":64,"rope_scaling":{{"type":"longrope","short_factor":[{short},1],"long_factor":[{long},1]}}"#)).is_err());
     }
     std::fs::remove_file(path).unwrap();
-}
-
-#[test]
-fn adapter_switch_and_detach_are_atomic() {
-    let mut registry = MultiLoraRegistry::new();
-    let make =
-        |name, alpha| LoraAdapter::new(name, 1, 2, 1, alpha, vec![2., 1.], vec![3.]).unwrap();
-    registry.register(make("a", 1.));
-    registry.register(make("b", 2.));
-    registry.activate("a").unwrap();
-    assert!(registry.activate("missing").is_err());
-    assert_eq!(
-        registry.apply_active_cpu_f64(&[1., 2.], &[1.]).unwrap(),
-        [13.]
-    );
-    registry.activate("b").unwrap();
-    assert_eq!(
-        registry.apply_active_cpu_f64(&[1., 2.], &[1.]).unwrap(),
-        [25.]
-    );
-    registry.unregister("b").unwrap();
-    assert!(registry.active().is_none());
-    assert!(LoraAdapter::new("overflow", usize::MAX, 2, 1, 1., vec![], vec![]).is_err());
-}
-
-#[test]
-fn mla_latent_norm_matches_two_token_reference_and_rolls_back_overflow() {
-    let cfg = MlaConfig {
-        d_model: 1,
-        num_heads: 1,
-        q_lora_rank: 1,
-        kv_lora_rank: 1,
-        qk_nope_head_dim: 1,
-        qk_rope_head_dim: 2,
-        v_head_dim: 1,
-        rope_theta: 10000.,
-    };
-    let mut layer = MlaLayer::new_synthetic(cfg, 0);
-    layer.w_dq = vec![1.];
-    layer.w_dkv = vec![1.];
-    layer.w_uq = vec![1.];
-    layer.w_qr = vec![0., 0.];
-    layer.w_kr = vec![0., 0.];
-    layer.w_uk = vec![1.];
-    layer.w_uv = vec![1.];
-    layer.w_o = vec![1.];
-    layer.latent_norm = Some(arch_ext::MlaLatentNorm {
-        query: vec![2.],
-        kv: vec![3.],
-        epsilon: 1.,
-    });
-    let mut cache = MlaKvCache::new();
-    let mut decoder = arch_ext::MlaDecoder::new(layer.clone()).unwrap();
-    let k0 = 3.0 / 2.0f64.sqrt();
-    let k1 = -6.0 / 5.0f64.sqrt();
-    let q1 = -4.0 / 5.0f64.sqrt();
-    let p0 = 1.0 / (1.0 + ((k1 - k0) * q1 / 3.0f64.sqrt()).exp());
-    let expected = (p0 * k0 + (1.0 - p0) * k1) as f32;
-    layer.append_kv(&[1.], 0, &mut cache).unwrap();
-    layer.append_kv(&[-2.], 1, &mut cache).unwrap();
-    assert!((cache.c_kv[1][0] - k1 as f32).abs() < 1e-6);
-    assert!((layer.forward_standard(&[-2.], 1, &cache)[0] - expected).abs() < 1e-6);
-    decoder.decode(&[1.]).unwrap();
-    assert!((decoder.decode(&[-2.]).unwrap()[0] - expected).abs() < 1e-6);
-
-    for projection in 0..3 {
-        let mut invalid = layer.clone();
-        match projection {
-            0 => invalid.w_dkv[0] = f32::MAX,
-            1 => invalid.w_kr[0] = f32::MAX,
-            _ => invalid.w_o[0] = f32::MAX,
-        }
-        let mut decoder = arch_ext::MlaDecoder::new(invalid).unwrap();
-        decoder.decode(&[0.]).unwrap();
-        assert!(decoder.decode(&[2.]).is_err());
-        assert_eq!(decoder.len(), 1);
-        assert_eq!(decoder.decode(&[0.]).unwrap(), [0.]);
-    }
-    layer.latent_norm.as_mut().unwrap().query.clear();
-    assert!(arch_ext::MlaDecoder::new(layer).is_err());
 }
 
 #[test]

@@ -4,7 +4,6 @@ use std::io::{self, BufRead, Read, Write};
 
 const HEADER_LIMIT: usize = 16 * 1024;
 const BODY_LIMIT: usize = 1024 * 1024;
-const COMMON: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\n";
 pub struct Request {
     pub http11: bool,
     pub keep_alive: bool,
@@ -12,6 +11,22 @@ pub struct Request {
     pub path: String,
     pub body: String,
     pub json_metrics: bool,
+    pub headers: Vec<(String, String)>,
+}
+impl Request {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn header_pairs(&self) -> Vec<(&str, &str)> {
+        self.headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect()
+    }
 }
 fn bad(s: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
@@ -67,6 +82,7 @@ pub fn read_with_buffer(
     let mut chunked = false;
     let mut accepts = None;
     let mut json_body = false;
+    let mut headers = Vec::new();
     loop {
         let h = line(r, &mut budget, scratch)?;
         if h.is_empty() {
@@ -77,6 +93,7 @@ pub fn read_with_buffer(
             .filter(|(k, _)| token(k))
             .ok_or_else(|| bad("invalid header"))?;
         let v = v.trim_matches([' ', '\t']);
+        headers.push((k.to_owned(), v.to_owned()));
         if k.eq_ignore_ascii_case("Accept") {
             accepts = Some(v.split(',').any(|mime| {
                 mime.split(';')
@@ -161,6 +178,7 @@ pub fn read_with_buffer(
         path,
         json_metrics: accepts.unwrap_or(json_body),
         body: String::from_utf8(body).map_err(|_| bad("body is not UTF-8"))?,
+        headers,
     })
 }
 pub struct Connection {
@@ -188,8 +206,24 @@ pub fn reply(
     mime: &str,
 ) -> io::Result<()> {
     let persist = w.persistence();
-    let reply = format!("HTTP/1.1 {status}\r\nConnection: {persist}\r\n{COMMON}{extra}Content-Type: {mime}\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+    let reply = format!("HTTP/1.1 {status}\r\nConnection: {persist}\r\n{extra}Content-Type: {mime}\r\nContent-Length: {}\r\n\r\n{body}",body.len());
     w.socket.write_all(reply.as_bytes())
+}
+pub fn write_preflight(
+    w: &mut Connection,
+    status_line: &str,
+    headers: &[(String, String)],
+) -> io::Result<()> {
+    let persist = w.persistence();
+    let mut out = format!("HTTP/1.1 {status_line}\r\nConnection: {persist}\r\n");
+    for (k, v) in headers {
+        out.push_str(k);
+        out.push_str(": ");
+        out.push_str(v);
+        out.push_str("\r\n");
+    }
+    out.push_str("Content-Length: 0\r\n\r\n");
+    w.socket.write_all(out.as_bytes())
 }
 pub fn error_body(msg: &str, kind: &str) -> String {
     format!(
@@ -199,6 +233,14 @@ pub fn error_body(msg: &str, kind: &str) -> String {
     )
 }
 pub fn error(w: &mut Connection, status: &str, msg: &str) -> io::Result<()> {
+    error_with_headers(w, status, msg, "")
+}
+pub fn error_with_headers(
+    w: &mut Connection,
+    status: &str,
+    msg: &str,
+    extra: &str,
+) -> io::Result<()> {
     json(
         w,
         status,
@@ -210,18 +252,39 @@ pub fn error(w: &mut Connection, status: &str, msg: &str) -> io::Result<()> {
                 "invalid_request_error"
             },
         ),
-        "",
+        extra,
     )
 }
 pub fn begin_sse(w: &mut Connection) -> io::Result<()> {
+    begin_sse_with_headers(w, "")
+}
+pub fn begin_sse_with_headers(w: &mut Connection, extra: &str) -> io::Result<()> {
     let framing = if w.http11 {
         "Transfer-Encoding: chunked\r\n"
     } else {
         ""
     };
     let persist = w.persistence();
-    let headers = format!("HTTP/1.1 200 OK\r\nConnection: {persist}\r\n{COMMON}{framing}Content-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n");
+    let headers = format!("HTTP/1.1 200 OK\r\nConnection: {persist}\r\n{extra}{framing}Content-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n");
     w.socket.write_all(headers.as_bytes())
+}
+pub fn raw_sse_frame(w: &mut Connection, frame: &str) -> io::Result<()> {
+    if w.http11 {
+        let mut buf = Vec::with_capacity(frame.len() + 16);
+        write!(&mut buf, "{:x}\r\n", frame.len())?;
+        buf.extend_from_slice(frame.as_bytes());
+        buf.extend_from_slice(b"\r\n");
+        w.socket.write_all(&buf)?;
+    } else {
+        w.socket.write_all(frame.as_bytes())?;
+    }
+    w.socket.flush()
+}
+pub fn finish_sse(w: &mut Connection) -> io::Result<()> {
+    if w.http11 {
+        w.socket.write_all(b"0\r\n\r\n")?;
+    }
+    w.socket.flush()
 }
 fn write_event(w: &mut impl Write, data: &str, chunked: bool) -> io::Result<()> {
     event_buffered(w, data, chunked, &mut Vec::new())

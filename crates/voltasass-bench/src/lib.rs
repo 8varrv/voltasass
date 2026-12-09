@@ -1,7 +1,6 @@
 //! Gate C live Tesla V100 physical ceiling calibration (HBM read/copy, L2, launch).
 mod kernel;
 mod report;
-mod sha256;
 pub use report::{GateCReport, Measurement};
 
 use kernel::{Mode, BLOCK, GRID, ILP, TILE};

@@ -3,14 +3,17 @@
 //! Publish the manifest last: incomplete writes are not loadable checkpoints.
 use super::*;
 use std::{collections::BTreeMap, fmt::Write, fs};
-#[path = "cache_digest.rs"]
-mod cache_digest;
-pub(crate) use cache_digest::digest as sha256_hex;
+pub(crate) use voltasass_core::sha256::sha256_hex;
 
 const VERSION: &str = "voltasass-qwen3-qpn-g128-n32-paired-v1";
 pub fn load_tokenizer(dir: &Path) -> LoadResult<crate::tokenizer::Tokenizer> {
     let bytes = Reader::open(dir)?.bytes("tokenizer.json")?;
     crate::tokenizer::Tokenizer::from_value(crate::safetensors::parse_json(&bytes)?)
+}
+pub fn load_config(dir: &Path, capacity: usize) -> LoadResult<QwenConfig> {
+    let bytes = Reader::open(dir)?.bytes("config.json")?;
+    let json = crate::safetensors::parse_json(&bytes)?;
+    QwenConfig::from_value(&json, capacity)
 }
 struct Reader<'a> {
     dir: &'a Path,

@@ -204,6 +204,19 @@ pub(crate) fn run(
     history: Option<&mut [f32]>,
     refine: bool,
 ) -> R<()> {
+    run_with_visual(e, layers, tokens, table, None, last, history, refine)
+}
+
+pub(crate) fn run_with_visual(
+    e: &DecodeEngine,
+    layers: &mut [ResidentLayer],
+    tokens: &[u32],
+    table: &DeviceBuffer,
+    visual_splice: Option<(&[f32], &[(usize, usize)])>,
+    last: &DeviceBuffer,
+    history: Option<&mut [f32]>,
+    refine: bool,
+) -> R<()> {
     let c = layers[0].c;
     let (q, k, d, h, i, hq, hk) = (
         c.q_width() as u32,
@@ -225,6 +238,10 @@ pub(crate) fn run(
     let alloc = |width: u32| e.ctx.alloc((m * width) as usize * 4);
     let p = DeviceBuffer::device_ptr;
     let ids = upload(&e.ctx, tokens)?;
+    let d_vis = match visual_splice {
+        Some((vis_emb, _)) if !vis_emb.is_empty() => Some(upload(&e.ctx, vis_emb)?),
+        _ => None,
+    };
     let x = alloc(h)?;
     let n = alloc(h.max(q).max(i))?;
     let res = alloc(h)?;
@@ -262,6 +279,22 @@ pub(crate) fn run(
         [h, 0],
         [h, 0],
     )?;
+    if let (Some(vis_buf), Some((_, spans))) = (&d_vis, visual_splice) {
+        let mut vis_elem_off = 0u64;
+        for &(seq_pos, count) in spans {
+            let elems = (count as u32) * h;
+            launch!(
+                e,
+                e.copy,
+                elems.div_ceil(128),
+                128;
+                p(vis_buf) + 4 * vis_elem_off,
+                p(&x) + 4 * u64::from(seq_pos as u32) * u64::from(h),
+                elems
+            )?;
+            vis_elem_off += u64::from(elems);
+        }
+    }
     for layer in layers {
         let (w, s) = (&layer.weights, &mut layer.s);
         launch!(e,e.norm,m,NORM_THREADS;p(&x),p(&w.input_ln),p(&n),m,h,c.rms_eps)?;

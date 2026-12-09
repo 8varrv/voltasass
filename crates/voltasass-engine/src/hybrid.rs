@@ -2,6 +2,8 @@
 //! resident on one stream. Only the final greedy ID crosses PCIe.
 use super::*;
 use crate::{
+    context_shift::{ContextShiftPlan, ContextShiftPolicy, ContextShiftRunner},
+    gdn_chunked::{GdnChunkConfig, GdnChunkedPrefillBuffers, GdnChunkedRunner, GDN_CHUNK_SIZE},
     gguf_loader::{self, Mixer, Weights, H, I, VOCAB},
     speculative::{AdaptiveDraftController, SpeculativeMethod},
     tokenizer::Tokenizer,
@@ -22,6 +24,23 @@ const STATE: usize = 48 * 128 * 128;
 const REC: usize = STATE + 3 * 10240;
 const RECORD: usize = 10240 + 48 + 48;
 const VERIFY_ROWS: usize = 8;
+const HYBRID_PREFILL_BLOCK: usize = 128;
+const HYBRID_EOS_TOKEN_IDS: [usize; 2] = [248046, 248044];
+
+/// Inspect a GGUF file's `general.architecture` metadata without loading weights.
+pub fn gguf_architecture(path: &Path) -> ResultT<Option<String>> {
+    let gguf = voltasass_gguf::reader::Gguf::open(path)?;
+    Ok(match gguf.metadata.get("general.architecture") {
+        Some(voltasass_gguf::reader::Value::String(arch)) => Some(arch.clone()),
+        _ => None,
+    })
+}
+
+/// Load the embedded tokenizer from a GGUF file.
+pub fn load_gguf_tokenizer(path: &Path) -> ResultT<Tokenizer> {
+    let gguf = voltasass_gguf::reader::Gguf::open(path)?;
+    Tokenizer::from_gguf(&gguf)
+}
 
 fn row(buffer: &DeviceBuffer, index: usize, width: usize) -> u64 {
     buffer.device_ptr() + (index * width * 4) as u64
@@ -108,9 +127,43 @@ struct Ops {
     rec: CudaFunction,
     gated_norm: CudaFunction,
 }
+struct HybridPrefillWorkspace {
+    max_m: usize,
+    x: DeviceBuffer,
+    n: DeviceBuffer,
+    half: DeviceBuffer,
+    input: DeviceBuffer,
+    mix: DeviceBuffer,
+    out: DeviceBuffer,
+    mid: DeviceBuffer,
+    gates: DeviceBuffer,
+    position: DeviceBuffer,
+    gdn_bufs: GdnChunkedPrefillBuffers,
+}
+impl HybridPrefillWorkspace {
+    fn new(ctx: &CudaContext, max_m: usize) -> R<Self> {
+        let alloc = |n| ctx.alloc(n * 4);
+        Ok(Self {
+            max_m,
+            x: alloc(max_m * H)?,
+            n: alloc(max_m * H)?,
+            half: ctx.alloc(max_m * I * 2)?,
+            input: alloc(max_m * 2 * I)?,
+            mix: alloc(max_m * 6144)?,
+            out: alloc(max_m * H)?,
+            mid: alloc(max_m * I)?,
+            gates: alloc(max_m * 96)?,
+            position: alloc(max_m * 2)?,
+            gdn_bufs: GdnChunkedPrefillBuffers::new(ctx, GdnChunkConfig::qwen35_27b(), max_m)?,
+        })
+    }
+}
 pub struct HybridModel {
     // Drop the executable before its captured kernels and allocations.
     decode_graph: Option<CudaGraphExec>,
+    prefill_ws: Option<HybridPrefillWorkspace>,
+    gdn_runner: GdnChunkedRunner,
+    ctx_shifter: Option<ContextShiftRunner>,
     engine: DecodeEngine,
     weights: Weights,
     state: Vec<Cache>,
@@ -118,6 +171,7 @@ pub struct HybridModel {
     ops: Ops,
     capacity: usize,
     graph: bool,
+    chunked_gdn: bool,
     pub tokenizer: Tokenizer,
     pub resident_bytes: usize,
 }
@@ -223,9 +277,14 @@ impl HybridModel {
             rec: load(ops::recurrent())?,
             gated_norm: load(ops::gated_rmsnorm())?,
         };
+        let gdn_runner = GdnChunkedRunner::new(&ctx)?;
         ctx.synchronize()?;
         let resident_bytes = before.saturating_sub(ctx.memory_info()?.0);
         Ok(Self {
+            decode_graph: None,
+            prefill_ws: None,
+            gdn_runner,
+            ctx_shifter: None,
             engine: e,
             weights,
             state,
@@ -234,12 +293,18 @@ impl HybridModel {
             capacity,
             tokenizer,
             graph: false,
-            decode_graph: None,
+            chunked_gdn: true,
             resident_bytes,
         })
     }
     pub fn set_graph(&mut self, enabled: bool) {
         self.graph = enabled;
+    }
+    pub fn set_chunked_gdn(&mut self, enabled: bool) {
+        self.chunked_gdn = enabled;
+    }
+    pub fn chunked_gdn_enabled(&self) -> bool {
+        self.chunked_gdn
     }
 
     fn step(
@@ -264,7 +329,7 @@ impl HybridModel {
         let captured = graph.is_some();
         let mut head_start = None;
         segment(&e.stream, graph, || {
-            self.forward_layers(1, profile, None, t)?;
+            self.forward_layers(1, profile, None, None, t)?;
             if head {
                 head_start = profile.then(Instant::now);
                 self.norm(&self.weights.final_norm, None)?;
@@ -309,8 +374,18 @@ impl HybridModel {
     }
 
     fn batch_project(&self, w: &Matrix, src: u64, dst: u64, m: u32) -> R<()> {
+        self.batch_project_with_half(w, src, dst, m, self.s.half.device_ptr())
+    }
+
+    fn batch_project_with_half(
+        &self,
+        w: &Matrix,
+        src: u64,
+        dst: u64,
+        m: u32,
+        half: u64,
+    ) -> R<()> {
         let e = &self.engine;
-        let half = self.s.half.device_ptr();
         prefill::layout(
             e,
             &e.batch.half,
@@ -324,7 +399,305 @@ impl HybridModel {
         launch_grid!(e,self.ops.hmma,[w.n.div_ceil(32),m.div_ceil(8),1],256;half,w.data.device_ptr(),dst,m,w.n,w.pk,w.code_bytes)
     }
 
-    fn forward_layers(&self, m: u32, profile: bool, tape: Option<u64>, t: &mut HybridRun) -> R<()> {
+    /// Production chunkwise-parallel GDN prefill (`L >= 32`):
+    /// processes prompts in blocks of up to `HYBRID_PREFILL_BLOCK` (128) tokens using
+    /// batched HMMA projections and `GdnChunkedRunner::launch_packed_auto_raw` (`C=32`),
+    /// seamlessly handling remainder chunks (`L % 32`) via exact sequential recurrence.
+    fn prefill_chunked_prompt(
+        &mut self,
+        prompt: &[usize],
+        start_pos: usize,
+        compute_head: bool,
+        profile: bool,
+        t: &mut HybridRun,
+    ) -> R<()> {
+        self.prefill_chunked_prompt_inner(prompt, start_pos, compute_head, profile, t, None)
+    }
+
+    fn prefill_chunked_prompt_inner(
+        &mut self,
+        prompt: &[usize],
+        start_pos: usize,
+        compute_head: bool,
+        profile: bool,
+        t: &mut HybridRun,
+        mut dflash_capture: Option<(
+            &mut crate::spec_arch::dflash2::DFlash2DraftModel,
+            &DeviceBuffer,
+        )>,
+    ) -> R<()> {
+        let block_cap = prompt.len().min(HYBRID_PREFILL_BLOCK);
+        let needs_alloc = self
+            .prefill_ws
+            .as_ref()
+            .is_none_or(|ws| ws.max_m < block_cap);
+        if needs_alloc {
+            self.prefill_ws = Some(HybridPrefillWorkspace::new(&self.engine.ctx, block_cap)?);
+        }
+        let ws = self.prefill_ws.take().expect("prefill workspace allocated");
+        let res = (|| -> R<()> {
+            let e = &self.engine;
+            let p = DeviceBuffer::device_ptr;
+            let cfg = GdnChunkConfig::qwen35_27b();
+            let mut last_m = 0usize;
+            for (blk_idx, chunk) in prompt.chunks(block_cap).enumerate() {
+                let offset = start_pos + blk_idx * block_cap;
+                let m = chunk.len();
+                let m32 = m as u32;
+                last_m = m;
+                for (i, &id) in chunk.iter().enumerate() {
+                    let embedding = row(&self.weights.embedding[id / 1024], id % 1024, H);
+                    launch!(
+                        e,
+                        self.ops.embed,
+                        (H / 512) as u32,
+                        128;
+                        embedding,
+                        row(&ws.x, i, H),
+                        row(&ws.position, i, 2),
+                        (offset + i) as u32
+                    )?;
+                }
+                for (layer_idx, (layer, cache)) in
+                    self.weights.layers.iter().zip(&self.state).enumerate()
+                {
+                    let start = profile.then(Instant::now);
+                    launch!(
+                        e,
+                        e.norm,
+                        m32,
+                        NORM_THREADS;
+                        p(&ws.x),
+                        p(&layer.norm),
+                        p(&ws.n),
+                        m32,
+                        H as u32,
+                        1e-6f32
+                    )?;
+                    match (&layer.mixer, cache) {
+                        (
+                            Mixer::Gdn {
+                                input: w,
+                                a,
+                                dt,
+                                conv,
+                                norm,
+                            },
+                            Cache::Gdn(state),
+                        ) => {
+                            self.batch_project_with_half(
+                                w,
+                                p(&ws.n),
+                                p(&ws.input),
+                                m32,
+                                p(&ws.half),
+                            )?;
+                            for i in 0..m {
+                                let input = row(&ws.input, i, w.n as usize);
+                                let alpha = input + 16384 * 4;
+                                let gates = row(&ws.gates, i, 96);
+                                launch!(
+                                    e,
+                                    self.ops.conv,
+                                    80,
+                                    128;
+                                    input,
+                                    p(conv),
+                                    p(state) + (STATE * 4) as u64,
+                                    alpha,
+                                    alpha + 48 * 4,
+                                    p(a),
+                                    p(dt),
+                                    gates
+                                )?;
+                            }
+                            if m >= GDN_CHUNK_SIZE {
+                                self.gdn_runner.launch_packed_auto_raw(
+                                    &e.stream,
+                                    cfg,
+                                    m,
+                                    p(&ws.input),
+                                    p(&ws.gates),
+                                    w.n,
+                                    96,
+                                    true,
+                                    &ws.gdn_bufs,
+                                    p(state),
+                                    p(&ws.mix),
+                                )?;
+                            } else {
+                                for i in 0..m {
+                                    launch!(
+                                        e,
+                                        self.ops.rec,
+                                        768,
+                                        256;
+                                        row(&ws.input, i, w.n as usize),
+                                        row(&ws.gates, i, 96),
+                                        p(state),
+                                        row(&ws.mix, i, 6144)
+                                    )?;
+                                }
+                            }
+                            for i in 0..m {
+                                let input = row(&ws.input, i, w.n as usize);
+                                let mix = row(&ws.mix, i, 6144);
+                                launch!(
+                                    e,
+                                    self.ops.gated_norm,
+                                    48,
+                                    128;
+                                    mix,
+                                    p(norm),
+                                    input + 10240 * 4
+                                )?;
+                            }
+                        }
+                        (Mixer::Full { input: w, qn, kn }, Cache::Full(kc, vc)) => {
+                            self.batch_project_with_half(
+                                w,
+                                p(&ws.n),
+                                p(&ws.input),
+                                m32,
+                                p(&ws.half),
+                            )?;
+                            for i in 0..m {
+                                let input = row(&ws.input, i, w.n as usize);
+                                let position = row(&ws.position, i, 2);
+                                launch!(
+                                    e,
+                                    self.ops.prep_qkv,
+                                    28,
+                                    128;
+                                    input,
+                                    p(qn),
+                                    p(&self.s.q),
+                                    p(&self.s.cos),
+                                    p(&self.s.sin),
+                                    position,
+                                    input + 12288 * 4,
+                                    p(kn),
+                                    p(kc),
+                                    p(vc)
+                                )?;
+                                unsafe {
+                                    self.ops.attention.launch_with_gate(
+                                        &e.stream,
+                                        p(&self.s.q),
+                                        p(kc),
+                                        p(vc),
+                                        row(&ws.mix, i, 6144),
+                                        p(&self.s.lse),
+                                        position + 4,
+                                        self.ops.splits,
+                                        0.0625,
+                                        Some(input),
+                                    )?;
+                                }
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                    self.batch_project_with_half(
+                        &layer.out,
+                        p(&ws.mix),
+                        p(&ws.out),
+                        m32,
+                        p(&ws.half),
+                    )?;
+                    launch!(
+                        e,
+                        e.fused,
+                        m32,
+                        NORM_THREADS;
+                        p(&ws.out),
+                        p(&ws.x),
+                        p(&layer.post),
+                        p(&ws.x),
+                        p(&ws.n),
+                        m32,
+                        H as u32,
+                        1e-6f32
+                    )?;
+                    self.batch_project_with_half(
+                        &layer.gu,
+                        p(&ws.n),
+                        p(&ws.input),
+                        m32,
+                        p(&ws.half),
+                    )?;
+                    prefill::layout(
+                        e,
+                        &e.batch.silu,
+                        p(&ws.input),
+                        p(&ws.mid),
+                        [0; 2],
+                        [I as u32, m32, 1],
+                        [I as u32, 0],
+                        [I as u32, 0],
+                    )?;
+                    self.batch_project_with_half(
+                        &layer.down,
+                        p(&ws.mid),
+                        p(&ws.out),
+                        m32,
+                        p(&ws.half),
+                    )?;
+                    let elements = m32 * H as u32;
+                    launch!(e, e.add, elements.div_ceil(128), 128; p(&ws.out), p(&ws.x), p(&ws.x), elements)?;
+                    if let Some((dflash, cap_buf)) = dflash_capture.as_ref() {
+                        let ids = &dflash.config().target_layer_ids;
+                        if let Some(slot) = ids.iter().position(|&id| id == layer_idx) {
+                            prefill::layout(
+                                e,
+                                &e.batch.copy,
+                                p(&ws.x),
+                                p(cap_buf) + (slot * H * 4) as u64,
+                                [0; 2],
+                                [H as u32, m32, 1],
+                                [H as u32, 0],
+                                [(ids.len() * H) as u32, 0],
+                            )?;
+                        }
+                    }
+                    if let Some(start) = start {
+                        e.stream.synchronize()?;
+                        match cache {
+                            Cache::Full(..) => t.attention += start.elapsed(),
+                            Cache::Gdn(_) => t.gdn += start.elapsed(),
+                        }
+                    }
+                }
+                if let Some((dflash, cap_buf)) = dflash_capture.as_mut() {
+                    dflash.update_context(&e.stream, p(cap_buf), m, offset)?;
+                }
+            }
+            if compute_head && last_m > 0 {
+                let last_row = row(&ws.x, last_m - 1, H);
+                launch!(e, e.copy, (H as u32).div_ceil(128), 128; last_row, p(&self.s.x), H as u32)?;
+                let head_start = profile.then(Instant::now);
+                self.norm(&self.weights.final_norm, None)?;
+                gem(e, &self.weights.head, p(&self.s.n), p(&self.s.logits))?;
+                self.reduce_row(0)?;
+                if let Some(start) = head_start {
+                    e.stream.synchronize()?;
+                    t.head += start.elapsed();
+                }
+            }
+            Ok(())
+        })();
+        self.prefill_ws = Some(ws);
+        res
+    }
+
+    fn forward_layers(
+        &self,
+        m: u32,
+        profile: bool,
+        tape: Option<u64>,
+        capture: Option<(&[usize], u64)>,
+        t: &mut HybridRun,
+    ) -> R<()> {
         let e = &self.engine;
         let s = &self.s;
         let p = DeviceBuffer::device_ptr;
@@ -336,7 +709,7 @@ impl HybridModel {
             }
         };
         let mut gdn_layer = 0;
-        for (layer, cache) in self.weights.layers.iter().zip(&self.state) {
+        for (layer_idx, (layer, cache)) in self.weights.layers.iter().zip(&self.state).enumerate() {
             let start = profile.then(Instant::now);
             self.norm(&layer.norm, tape.map(|_| m))?;
             match (&layer.mixer, cache) {
@@ -424,6 +797,20 @@ impl HybridModel {
                 self.ops
                     .down_add
                     .launch(e, &layer.down, p(&s.mid), p(&s.x))?;
+            }
+            if let Some((layer_ids, dst_ptr)) = capture {
+                if let Some(slot) = layer_ids.iter().position(|&id| id == layer_idx) {
+                    prefill::layout(
+                        e,
+                        &e.batch.copy,
+                        p(&s.x),
+                        dst_ptr + (slot * H * 4) as u64,
+                        [0; 2],
+                        [H as u32, m, 1],
+                        [H as u32, 0],
+                        [(layer_ids.len() * H) as u32, 0],
+                    )?;
+                }
             }
             if let Some(start) = start {
                 e.stream.synchronize()?;
@@ -519,7 +906,12 @@ impl HybridModel {
             } if min_n > 0 && max_n >= min_n && draft_tokens > 0 => {
                 (min_n, max_n, draft_tokens.min(count))
             }
-            _ => return Err("hybrid supports greedy and n-gram decoding".into()),
+            _ => {
+                return Err(
+                    "hybrid supports greedy, n-gram (via generate), and DFlash 2 (via generate_with_dflash2)"
+                        .into(),
+                )
+            }
         };
         let mut history = Vec::with_capacity(prompt.len() + count);
         history.extend_from_slice(prompt);
@@ -531,10 +923,9 @@ impl HybridModel {
             .then(|| self.engine.ctx.alloc((width + 1) * 48 * RECORD * 4))
             .transpose()?;
         const { assert!(REC % (4 * 128) == 0) };
-        let e = &self.engine;
         for cache in &self.state {
             if let Cache::Gdn(r) = cache {
-                launch!(e,self.ops.zero,(REC / (4 * 128)) as u32,128;r.device_ptr())?;
+                launch!(&self.engine,self.ops.zero,(REC / (4 * 128)) as u32,128;r.device_ptr())?;
                 if width > 0 {
                     checkpoint.push(self.engine.ctx.alloc(REC * 4)?);
                 }
@@ -545,18 +936,27 @@ impl HybridModel {
         let mut graph = self.decode_graph.take();
         let mut run = HybridRun::default();
         let start = Instant::now();
-        for (pos, &id) in prompt.iter().enumerate() {
-            let last = pos + 1 == prompt.len();
-            let next = self.step(
-                id,
-                pos,
-                last,
-                false,
-                &mut run,
-                self.graph.then_some(&mut graph),
-            )?;
-            if last {
-                history.push(next);
+        if self.chunked_gdn && prompt.len() >= GDN_CHUNK_SIZE {
+            self.prefill_chunked_prompt(prompt, 0, true, profile, &mut run)?;
+            self.engine.stream.synchronize()?;
+            let mut winner = [0u32; 2];
+            self.s.id.copy_to(&mut winner)?;
+            require((winner[0] as usize) < VOCAB, "no finite hybrid logits")?;
+            history.push(winner[0] as usize);
+        } else {
+            for (pos, &id) in prompt.iter().enumerate() {
+                let last = pos + 1 == prompt.len();
+                let next = self.step(
+                    id,
+                    pos,
+                    last,
+                    false,
+                    &mut run,
+                    self.graph.then_some(&mut graph),
+                )?;
+                if last {
+                    history.push(next);
+                }
             }
         }
         run.ttft = start.elapsed();
@@ -608,12 +1008,13 @@ impl HybridModel {
                 let m = VERIFY_ROWS.min(proposal.len() + 1 - offset);
                 for (i, id) in inputs.by_ref().take(m).enumerate() {
                     let embedding = row(&self.weights.embedding[id / 1024], id % 1024, H);
-                    launch!(e,self.ops.embed,(H/512) as u32,128;embedding,row(&self.s.x,i,H),row(&self.s.position,i,2),(pos + offset + i) as u32)?;
+                    launch!(&self.engine,self.ops.embed,(H/512) as u32,128;embedding,row(&self.s.x,i,H),row(&self.s.position,i,2),(pos + offset + i) as u32)?;
                 }
                 self.forward_layers(
                     m as u32,
                     profile,
                     Some(tape + (offset * 48 * RECORD * 4) as u64),
+                    None,
                     &mut run,
                 )?;
                 let head_start = profile.then(Instant::now);
@@ -627,7 +1028,7 @@ impl HybridModel {
                 for i in 0..m {
                     self.reduce_row(i)?;
                 }
-                e.stream.synchronize()?;
+                self.engine.stream.synchronize()?;
                 let mut winners = [0u32; 2 * VERIFY_ROWS];
                 self.s.id.copy_to(&mut winners[..2 * m])?;
                 for pair in winners[..2 * m].chunks_exact(2) {
@@ -657,5 +1058,581 @@ impl HybridModel {
         run.tokens = history.split_off(prompt.len());
         self.decode_graph = graph;
         Ok(run)
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        VOCAB
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn eos_token_ids(&self) -> &'static [usize] {
+        &HYBRID_EOS_TOKEN_IDS
+    }
+
+    fn step_logits(
+        &self,
+        id: usize,
+        pos: usize,
+        head: bool,
+        t: &mut HybridRun,
+        graph: Option<&mut Option<CudaGraphExec>>,
+        logits_out: Option<&mut [f32]>,
+    ) -> R<()> {
+        let e = &self.engine;
+        let s = &self.s;
+        let p = DeviceBuffer::device_ptr;
+        require(
+            id < VOCAB && pos < self.capacity,
+            "invalid hybrid token or position",
+        )?;
+        let embedding = p(&self.weights.embedding[id / 1024]) + ((id % 1024) * H * 4) as u64;
+        launch!(e,self.ops.embed,(H/512) as u32,128;embedding,p(&s.x),p(&s.position),pos as u32)?;
+        let graph = graph.filter(|_| head);
+        let captured = graph.is_some();
+        segment(&e.stream, graph, || {
+            self.forward_layers(1, false, None, None, t)?;
+            if head {
+                self.norm(&self.weights.final_norm, None)?;
+                gem(e, &self.weights.head, p(&s.n), p(&s.logits))?;
+                self.reduce_row(0)?;
+            }
+            Ok(())
+        })?;
+        if captured {
+            t.graph_launches += 1;
+        }
+        if let Some(dst) = logits_out {
+            require(dst.len() == VOCAB, "invalid hybrid logits buffer length")?;
+            e.stream.synchronize()?;
+            s.logits.copy_to(dst)?;
+        }
+        Ok(())
+    }
+
+    /// Stream tokens using `Sampler`, `AdvancedSamplerConfig`, `LogitConstraint`,
+    /// repetition penalty, stop sequences, and per-token callbacks.
+    /// Existing greedy / n-gram `generate` remains untouched.
+    pub fn generate_stream(
+        &mut self,
+        tokenizer: &dyn crate::generate::TokenBytes,
+        prompt_tokens: &[usize],
+        params: &crate::generate::GenerateParams,
+        options: crate::generate::GenerateOptions<'_>,
+        mut event: impl FnMut(crate::generate::GenerationEvent<'_>) -> bool,
+    ) -> ResultT<crate::generate::Generation> {
+        use crate::generate::{Generation, GenerationDecoder, StopReason};
+
+        if prompt_tokens.is_empty()
+            || prompt_tokens
+                .iter()
+                .chain(&params.eos_token_ids)
+                .any(|&x| x >= VOCAB)
+            || prompt_tokens
+                .len()
+                .checked_add(params.max_tokens.saturating_sub(1))
+                .is_none_or(|n| n > self.capacity)
+        {
+            return Err("invalid hybrid request length or token".into());
+        }
+        if params.max_tokens == 0 {
+            return Ok(Generation {
+                tokens: Vec::new(),
+                reason: StopReason::MaxTokens,
+                reused: 0,
+                prefilled: 0,
+            });
+        }
+
+        let mut decoder = GenerationDecoder::new(
+            tokenizer,
+            VOCAB,
+            &HYBRID_EOS_TOKEN_IDS,
+            prompt_tokens,
+            params,
+            options,
+        )?;
+
+        const { assert!(REC % (4 * 128) == 0) };
+        let e = &self.engine;
+        for cache in &self.state {
+            if let Cache::Gdn(r) = cache {
+                launch!(e,self.ops.zero,(REC / (4 * 128)) as u32,128;r.device_ptr())?;
+            }
+        }
+
+        let mut graph = self.decode_graph.take();
+        let mut run = HybridRun::default();
+        let mut logits = vec![0.0f32; VOCAB];
+        let result = (|| -> ResultT<Generation> {
+            if self.chunked_gdn && prompt_tokens.len() >= GDN_CHUNK_SIZE {
+                self.prefill_chunked_prompt(prompt_tokens, 0, true, false, &mut run)?;
+                self.engine.stream.synchronize()?;
+                self.s.logits.copy_to(&mut logits)?;
+            } else {
+                for (pos, &id) in prompt_tokens.iter().enumerate() {
+                    let last = pos + 1 == prompt_tokens.len();
+                    self.step_logits(
+                        id,
+                        pos,
+                        last,
+                        &mut run,
+                        self.graph.then_some(&mut graph),
+                        last.then_some(logits.as_mut_slice()),
+                    )?;
+                }
+            }
+
+            let mut tokens = Vec::with_capacity(params.max_tokens);
+            let mut reason;
+            loop {
+                let (id, stop) = decoder.step(&mut logits, &mut event)?;
+                if let Some(StopReason::Eos(eos_id)) = stop {
+                    reason = StopReason::Eos(eos_id);
+                    break;
+                }
+                tokens.push(id);
+                if let Some(stop_reason) = stop {
+                    reason = stop_reason;
+                    break;
+                }
+                if tokens.len() >= params.max_tokens {
+                    reason = StopReason::MaxTokens;
+                    break;
+                }
+                let pos = prompt_tokens.len() + tokens.len() - 1;
+                self.step_logits(
+                    id,
+                    pos,
+                    true,
+                    &mut run,
+                    self.graph.then_some(&mut graph),
+                    Some(logits.as_mut_slice()),
+                )?;
+            }
+
+            if matches!(reason, StopReason::Eos(_) | StopReason::MaxTokens) {
+                if let Some(stop_reason) = decoder.finish(&mut event)? {
+                    reason = stop_reason;
+                }
+            }
+            self.engine.stream.synchronize()?;
+            Ok(Generation {
+                tokens,
+                reason,
+                reused: 0,
+                prefilled: prompt_tokens.len(),
+            })
+        })();
+        self.decode_graph = graph;
+        result
+    }
+
+    /// Shift all 16 Full Attention KV caches in-place when `seq_len >= self.capacity`,
+    /// preserving the first `policy.n_keep` sink tokens and re-rotating surviving keys
+    /// by `-n_discard` on the partial 64-dim split-half RoPE subspace (`rope_base = 1e7`).
+    ///
+    /// GDN recurrent layers hold constant-size state matrices and require no KV eviction.
+    pub fn shift_full_attention_kv(
+        &mut self,
+        seq_len: usize,
+        policy: &ContextShiftPolicy,
+    ) -> ResultT<Option<ContextShiftPlan>> {
+        let kv_layers: Vec<(&DeviceBuffer, &DeviceBuffer)> = self
+            .state
+            .iter()
+            .filter_map(|c| match c {
+                Cache::Full(kc, vc) => Some((kc, vc)),
+                Cache::Gdn(_) => None,
+            })
+            .collect();
+        if self.ctx_shifter.is_none() {
+            self.ctx_shifter = Some(ContextShiftRunner::new(&self.engine.ctx)?);
+        }
+        let plan = self
+            .ctx_shifter
+            .as_ref()
+            .expect("ctx_shifter initialized")
+            .maybe_shift_f32_head_major_d256_rot64(
+                &self.engine.ctx,
+                &self.engine.stream,
+                seq_len,
+                self.capacity,
+                policy,
+                &kv_layers,
+                4,
+            )?;
+        Ok(plan)
+    }
+
+    /// Continuous greedy generation with automatic llama.cpp-style Context Shifting:
+    /// whenever the KV cache position reaches `self.capacity`, shifts all Full Attention
+    /// layers in-place (keeping `policy.n_keep` sinks + negative-delta RoPE rotation)
+    /// and continues seamlessly beyond `self.capacity`.
+    pub fn generate_with_context_shift(
+        &mut self,
+        prompt: &[usize],
+        count: usize,
+        policy: ContextShiftPolicy,
+    ) -> ResultT<(HybridRun, Vec<ContextShiftPlan>)> {
+        if count == 0 || prompt.is_empty() || prompt.iter().any(|&x| x >= VOCAB) {
+            return Err("invalid hybrid context-shift request".into());
+        }
+        if policy.n_keep >= self.capacity {
+            return Err("context-shift n_keep must be < capacity".into());
+        }
+        const { assert!(REC % (4 * 128) == 0) };
+        let e = &self.engine;
+        for cache in &self.state {
+            if let Cache::Gdn(r) = cache {
+                launch!(e, self.ops.zero, (REC / (4 * 128)) as u32, 128; r.device_ptr())?;
+            }
+        }
+        let mut graph = self.decode_graph.take();
+        let mut run = HybridRun::default();
+        let mut shifts = Vec::new();
+        let mut kv_pos = 0usize;
+        let start = Instant::now();
+        let result = (|| -> ResultT<()> {
+            if self.chunked_gdn && prompt.len() >= GDN_CHUNK_SIZE && prompt.len() <= self.capacity {
+                self.prefill_chunked_prompt(prompt, 0, true, false, &mut run)?;
+                self.engine.stream.synchronize()?;
+                let mut winner = [0u32; 2];
+                self.s.id.copy_to(&mut winner)?;
+                require((winner[0] as usize) < VOCAB, "no finite hybrid logits")?;
+                run.tokens.push(winner[0] as usize);
+                kv_pos = prompt.len();
+            } else {
+                for (idx, &id) in prompt.iter().enumerate() {
+                    if kv_pos >= self.capacity {
+                        if let Some(plan) = self.shift_full_attention_kv(kv_pos, &policy)? {
+                            kv_pos = plan.new_seq_len;
+                            shifts.push(plan);
+                        }
+                    }
+                    let last = idx + 1 == prompt.len();
+                    let next = self.step(
+                        id,
+                        kv_pos,
+                        last,
+                        false,
+                        &mut run,
+                        self.graph.then_some(&mut graph),
+                    )?;
+                    kv_pos += 1;
+                    if last {
+                        run.tokens.push(next);
+                    }
+                }
+            }
+            run.ttft = start.elapsed();
+            let decode_start = Instant::now();
+            while run.tokens.len() < count {
+                if kv_pos >= self.capacity {
+                    if let Some(plan) = self.shift_full_attention_kv(kv_pos, &policy)? {
+                        kv_pos = plan.new_seq_len;
+                        shifts.push(plan);
+                    }
+                }
+                let last = *run.tokens.last().unwrap();
+                let next = self.step(
+                    last,
+                    kv_pos,
+                    true,
+                    false,
+                    &mut run,
+                    self.graph.then_some(&mut graph),
+                )?;
+                kv_pos += 1;
+                run.tokens.push(next);
+            }
+            self.engine.stream.synchronize()?;
+            run.decode = decode_start.elapsed();
+            Ok(())
+        })();
+        self.decode_graph = graph;
+        result?;
+        Ok((run, shifts))
+    }
+
+    /// Greedy lossless speculative decoding using a `DFlash2DraftModel` (`block_size = 8`).
+    ///
+    /// Extracts target residual hidden states at `dflash.config().target_layer_ids`
+    /// (`[5, 19, 33, 47, 61]`), incrementally updates the draft model's 5-layer KV cache,
+    /// drafts `block_size - 1` tokens in parallel using the shared target embedding and LM head,
+    /// and verifies them in a single target batch with exact GDN state rollback on rejection.
+    pub fn generate_with_dflash2(
+        &mut self,
+        dflash: &mut crate::spec_arch::dflash2::DFlash2DraftModel,
+        prompt: &[usize],
+        count: usize,
+        use_selector: bool,
+        profile: bool,
+    ) -> ResultT<crate::spec_arch::dflash2::DFlash2Run> {
+        use crate::spec_arch::dflash2::{DFlash2Run, DFlash2Timings};
+
+        if count == 0
+            || prompt.is_empty()
+            || prompt.iter().any(|&x| x >= VOCAB)
+            || prompt
+                .len()
+                .checked_add(count - 1)
+                .is_none_or(|n| n > self.capacity)
+        {
+            return Err("invalid hybrid DFlash 2 request length or token".into());
+        }
+        let dcfg = dflash.config().clone();
+        if dcfg.hidden_size != H || dcfg.vocab_size != VOCAB {
+            return Err("DFlash 2 hidden_size or vocab_size mismatch with HybridModel".into());
+        }
+        if dcfg.block_size < 2 || dcfg.block_size > VERIFY_ROWS {
+            return Err("DFlash 2 block_size must be in 2..=8".into());
+        }
+
+        let block_size = dcfg.block_size;
+        let num_target_layers = dcfg.target_layer_ids.len();
+        let target_layer_ids = dcfg.target_layer_ids.clone();
+        let mask_token_id = dcfg.mask_token_id;
+        let selector_rank = dcfg.selector_rank;
+
+        let mut history = Vec::with_capacity(prompt.len() + count);
+        history.extend_from_slice(prompt);
+
+        let mut checkpoint = Vec::new();
+        let records = self
+            .engine
+            .ctx
+            .alloc(block_size * 48 * RECORD * 4)?;
+        const { assert!(REC % (4 * 128) == 0) };
+        for cache in &self.state {
+            if let Cache::Gdn(r) = cache {
+                launch!(&self.engine,self.ops.zero,(REC / (4 * 128)) as u32,128;r.device_ptr())?;
+                checkpoint.push(self.engine.ctx.alloc(REC * 4)?);
+            }
+        }
+
+        let cap_rows = block_size.max(prompt.len().min(HYBRID_PREFILL_BLOCK));
+        let capture_buf = self
+            .engine
+            .ctx
+            .alloc(cap_rows * num_target_layers * H * 4)?;
+        let embed_buf = self.engine.ctx.alloc(block_size * H * 4)?;
+
+        let mut draft_logits_host = vec![0.0f32; (block_size - 1) * VOCAB];
+        let mut proj_h_host = vec![0.0f32; (block_size - 1) * selector_rank];
+        let mut target_greedy = Vec::with_capacity(block_size);
+
+        dflash.reset();
+
+        let mut inner_run = HybridRun::default();
+        let mut timings = DFlash2Timings::default();
+        let p = DeviceBuffer::device_ptr;
+
+        // 1. Prefill target and populate DFlash 2 context KV cache.
+        let t_prefill = Instant::now();
+        let first = if self.chunked_gdn && prompt.len() >= GDN_CHUNK_SIZE {
+            self.prefill_chunked_prompt_inner(
+                prompt,
+                0,
+                true,
+                false,
+                &mut inner_run,
+                Some((dflash, &capture_buf)),
+            )?;
+            self.engine.stream.synchronize()?;
+            let mut winner = [0u32; 2];
+            self.s.id.copy_to(&mut winner)?;
+            require((winner[0] as usize) < VOCAB, "no finite hybrid logits")?;
+            winner[0] as usize
+        } else {
+            let mut first_tok = 0usize;
+            for (pos, &id) in prompt.iter().enumerate() {
+                let last = pos + 1 == prompt.len();
+                let embedding =
+                    p(&self.weights.embedding[id / 1024]) + ((id % 1024) * H * 4) as u64;
+                launch!(
+                    &self.engine,
+                    self.ops.embed,
+                    (H / 512) as u32,
+                    128;
+                    embedding,
+                    p(&self.s.x),
+                    p(&self.s.position),
+                    pos as u32
+                )?;
+                let cap_row = p(&capture_buf) + (pos * num_target_layers * H * 4) as u64;
+                self.forward_layers(
+                    1,
+                    false,
+                    None,
+                    Some((&target_layer_ids, cap_row)),
+                    &mut inner_run,
+                )?;
+                if last {
+                    self.norm(&self.weights.final_norm, None)?;
+                    gem(&self.engine, &self.weights.head, p(&self.s.n), p(&self.s.logits))?;
+                    self.reduce_row(0)?;
+                    self.engine.stream.synchronize()?;
+                    let mut winner = [0u32; 2];
+                    self.s.id.copy_to(&mut winner)?;
+                    require((winner[0] as usize) < VOCAB, "no finite hybrid logits")?;
+                    first_tok = winner[0] as usize;
+                }
+            }
+            dflash.update_context(&self.engine.stream, p(&capture_buf), prompt.len(), 0)?;
+            self.engine.stream.synchronize()?;
+            first_tok
+        };
+        let ttft = t_prefill.elapsed();
+        history.push(first);
+
+        // 2. DFlash 2 speculative decode loop.
+        let mut verify_steps = 0usize;
+        let mut proposed = 0usize;
+        let mut accepted_total = 0usize;
+        let mut rollbacks = 0usize;
+
+        let t_decode = Instant::now();
+        while history.len() - prompt.len() < count {
+            let pos = history.len() - 1;
+            let last = history[pos];
+            let remaining = count - (history.len() - prompt.len());
+            if remaining == 1 {
+                let t_v = Instant::now();
+                let next = self.step(last, pos, true, false, &mut inner_run, None)?;
+                timings.verify += t_v.elapsed();
+                history.push(next);
+                verify_steps += 1;
+                break;
+            }
+            let k = (remaining - 1).min(block_size - 1);
+
+            // Phase 1: Draft block [anchor, mask_id, ..., mask_id]
+            let t_d = Instant::now();
+            for i in 0..block_size {
+                let tok = if i == 0 { last } else { mask_token_id };
+                let src = row(&self.weights.embedding[tok / 1024], tok % 1024, H);
+                let dst = row(&embed_buf, i, H);
+                launch!(&self.engine, self.engine.copy, (H as u32).div_ceil(128), 128; src, dst, H as u32)?;
+            }
+            let (draft_hidden_ptr, _proj_h_ptr) =
+                dflash.draft_block_hidden(&self.engine.stream, p(&embed_buf), pos)?;
+            if profile {
+                self.engine.stream.synchronize()?;
+                timings.draft += t_d.elapsed();
+            }
+
+            // Phase 2: Shared LM head over draft_hidden [block_size - 1, H]
+            let t_h = Instant::now();
+            self.batch_project(
+                &self.weights.head,
+                draft_hidden_ptr,
+                p(&self.s.logits),
+                (block_size - 1) as u32,
+            )?;
+            self.engine.stream.synchronize()?;
+            if profile {
+                timings.lm_head += t_h.elapsed();
+            }
+
+            // Phase 3: Candidate Selector (or plain argmax)
+            let t_s = Instant::now();
+            self.s.logits.copy_to(&mut draft_logits_host)?;
+            if use_selector {
+                dflash.copy_proj_h_to(&mut proj_h_host)?;
+            }
+            let full_draft =
+                dflash.select_candidates(last, &draft_logits_host, &proj_h_host, use_selector);
+            let proposal = &full_draft[..k];
+            timings.selector += t_s.elapsed();
+
+            // Phase 4: Target verification (single batch of m = k + 1 <= 8 tokens)
+            let t_v = Instant::now();
+            self.snapshot(&checkpoint, false)?;
+            let tape = records.device_ptr();
+            let m = k + 1;
+            for (i, id) in std::iter::once(last)
+                .chain(proposal.iter().copied())
+                .enumerate()
+            {
+                let embedding = row(&self.weights.embedding[id / 1024], id % 1024, H);
+                launch!(
+                    &self.engine,
+                    self.ops.embed,
+                    (H / 512) as u32,
+                    128;
+                    embedding,
+                    row(&self.s.x, i, H),
+                    row(&self.s.position, i, 2),
+                    (pos + i) as u32
+                )?;
+            }
+            self.forward_layers(
+                m as u32,
+                false,
+                Some(tape),
+                Some((&target_layer_ids, p(&capture_buf))),
+                &mut inner_run,
+            )?;
+            self.norm(&self.weights.final_norm, Some(m as u32))?;
+            self.batch_project(
+                &self.weights.head,
+                p(&self.s.n),
+                p(&self.s.logits),
+                m as u32,
+            )?;
+            for i in 0..m {
+                self.reduce_row(i)?;
+            }
+            self.engine.stream.synchronize()?;
+            let mut winners = [0u32; 2 * VERIFY_ROWS];
+            self.s.id.copy_to(&mut winners[..2 * m])?;
+            target_greedy.clear();
+            for pair in winners[..2 * m].chunks_exact(2) {
+                require((pair[0] as usize) < VOCAB, "no finite hybrid logits")?;
+                target_greedy.push(pair[0] as usize);
+            }
+            let (accepted, bonus) = crate::speculative::verify_greedy(proposal, &target_greedy);
+            if accepted < k {
+                self.snapshot(&checkpoint, true)?;
+                rollbacks += 1;
+                self.replay(tape, accepted + 1)?;
+            }
+            if profile {
+                self.engine.stream.synchronize()?;
+            }
+            timings.verify += t_v.elapsed();
+
+            // Phase 5: Incremental context update for the `accepted + 1` committed tokens
+            if history.len() - prompt.len() + accepted + 1 < count {
+                let t_c = Instant::now();
+                dflash.update_context(&self.engine.stream, p(&capture_buf), accepted + 1, pos)?;
+                if profile {
+                    self.engine.stream.synchronize()?;
+                }
+                timings.ctx_update += t_c.elapsed();
+            }
+
+            history.extend_from_slice(&proposal[..accepted]);
+            history.push(bonus);
+            verify_steps += 1;
+            proposed += k;
+            accepted_total += accepted;
+        }
+        self.engine.stream.synchronize()?;
+        let decode = t_decode.elapsed();
+
+        Ok(DFlash2Run {
+            tokens: history.split_off(prompt.len()),
+            ttft,
+            decode,
+            verify_steps,
+            proposed,
+            accepted: accepted_total,
+            rollbacks,
+            timings,
+        })
     }
 }

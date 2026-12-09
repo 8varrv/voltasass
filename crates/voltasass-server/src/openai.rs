@@ -1,4 +1,19 @@
+use crate::chat::{
+    parse_tool_choice, parse_tools, render_chat_with_template, ChatRenderOptions, ChatTemplate,
+    ToolChoice, ToolDefinition,
+};
 use crate::json::{parse, quote, Json};
+use crate::prod_middleware::{
+    openai_to_anthropic_response, AnthropicSseTranslator, OpenAiChatRequest, OpenAiChatResponse,
+    OpenAiStreamDelta, OpenAiToolCall, OpenAiToolChoice, OpenAiUsage,
+};
+use crate::tool_constraint::{
+    build_tool_constraint_from_json, ToolCallConstraint, ToolConstraintPlan,
+};
+use crate::vlm_api::{
+    expand_image_placeholders, parse_multimodal_messages, ContentPart, ImageSource,
+    VisionPlaceholderTemplate,
+};
 use crate::{http, scheduler::Metrics};
 use std::{
     cell::Cell,
@@ -8,15 +23,23 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use voltasass_engine::{
-    chat::{self, ChatMessage},
-    generate::{generate_ngram_stream, GenerateOptions, GenerationEvent, TokenBytes},
+    chat::ChatMessage,
+    generate::{
+        generate_ngram_stream, GenerateOptions, GenerationDecoder, GenerationEvent, TokenBytes,
+    },
+    hybrid::HybridModel,
     model::ModelType,
+    qwen4::Qwen4Model,
+    sampling::SamplingParams,
     tokenizer::Tokenizer,
-    GenerateParams, Generation, QwenModel, Session, StopReason,
+    vlm::VisionSpecialTokens,
+    GenerateParams, Generation, QwenModel, Session, SpeculativeMethod, SpeculativeStats,
+    StopReason,
 };
 
 use voltasass_engine::structured::{
-    JsonSchema, JsonSchemaConstraint, JsonValue, LogitConstraint, ParsedEvent, ParsedToolCall,
+    GbnfGrammar, JsonSchema, JsonSchemaConstraint, JsonValue, LogitConstraint, ParsedEvent,
+    ParsedToolCall, RegexConstraint, TokenLogprob,
 };
 
 fn enum_value(value: &Json) -> Result<JsonValue, &'static str> {
@@ -167,31 +190,249 @@ fn response_format(v: &Json) -> Result<Option<JsonSchemaConstraint>, &'static st
     };
     Ok(Some(JsonSchemaConstraint::new(s)))
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamOptions {
+    pub include_usage: bool,
+}
+
+fn parse_f32_field(obj: &std::collections::BTreeMap<String, Json>, key: &str, err: &'static str) -> Result<Option<f32>, &'static str> {
+    match obj.get(key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(v) => v.number()?.parse::<f32>().map(Some).map_err(|_| err),
+    }
+}
+
+fn parse_usize_field(obj: &std::collections::BTreeMap<String, Json>, key: &str, err: &'static str) -> Result<Option<usize>, &'static str> {
+    match obj.get(key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(v) => v.number()?.parse::<usize>().map(Some).map_err(|_| err),
+    }
+}
+
+type VisionReply = Result<(usize, Vec<f32>), String>;
+type VisionRequest = (Vec<u8>, SyncSender<VisionReply>);
+
+/// Loaded GPU vision encoder (`mmproj*.gguf`) running on a dedicated CUDA
+/// worker thread so HTTP worker threads can safely encode `image_url` inputs
+/// on V100 SM70 with proper CUDA context affinity.
+pub struct VisionRuntime {
+    tx: Mutex<SyncSender<VisionRequest>>,
+}
+
+impl VisionRuntime {
+    /// Opens an `mmproj*.gguf` file on a dedicated CUDA worker thread and
+    /// uploads its vision encoder + projector weights to the given SM70 device.
+    pub fn load_mmproj(
+        path: &std::path::Path,
+        device_ordinal: i32,
+    ) -> Result<Self, Box<dyn Error>> {
+        use voltasass_engine::vlm::{
+            GpuVisionEncoder, ImageNormConfig, MmprojGguf, PreprocessConfig, VisionMlpKind,
+            VisionNormKind, VisionPosEmbedKind,
+        };
+        use voltasass_runtime::CudaDriver;
+
+        let path = path.to_path_buf();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<VisionRequest>(16);
+
+        std::thread::spawn(move || {
+            let init = (|| -> Result<(GpuVisionEncoder, PreprocessConfig, usize), String> {
+                let driver = CudaDriver::load().map_err(|e| e.to_string())?;
+                let ctx = driver
+                    .retain_primary(device_ordinal)
+                    .map_err(|e| e.to_string())?;
+                let mut mmproj = MmprojGguf::open(&path).map_err(|e| e.to_string())?;
+                let md = mmproj.metadata.clone();
+                let pos_embed = if md.vision_tensors.iter().any(|t| t == "v.position_embd.weight")
+                {
+                    VisionPosEmbedKind::Learned2D
+                } else {
+                    VisionPosEmbedKind::VisionRope2D {
+                        rope_theta: 10_000.0,
+                    }
+                };
+                let mlp_kind = if md.vision_tensors.iter().any(|t| t.contains("ffn_gate")) {
+                    VisionMlpKind::SwiGlu
+                } else {
+                    VisionMlpKind::Gelu
+                };
+                let norm_kind = if md.projector_type.contains("qwen2.5")
+                    || md.projector_type.contains("qwen3")
+                {
+                    VisionNormKind::RmsNorm
+                } else {
+                    VisionNormKind::LayerNorm
+                };
+                let weights = mmproj
+                    .load_weights(norm_kind, mlp_kind, pos_embed)
+                    .map_err(|e| e.to_string())?;
+                let llm_hidden_size = weights.config.llm_hidden_size;
+                let preprocess = PreprocessConfig {
+                    target_width: md.image_size,
+                    target_height: md.image_size,
+                    patch_size: md.patch_size,
+                    spatial_merge_size: md.spatial_merge_size,
+                    norm: ImageNormConfig {
+                        mean: md.image_mean,
+                        std: md.image_std,
+                    },
+                };
+                let encoder = GpuVisionEncoder::new(ctx, &weights).map_err(|e| e.to_string())?;
+                Ok((encoder, preprocess, llm_hidden_size))
+            })();
+
+            let (encoder, preprocess, llm_hidden_size) = match init {
+                Ok(state) => {
+                    let _ = ready_tx.send(Ok(()));
+                    state
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            };
+
+            for (bytes, reply_tx) in job_rx {
+                let res = (|| -> VisionReply {
+                    use voltasass_engine::vlm::{preprocess_image, RgbImage};
+                    let rgb = RgbImage::from_bytes(&bytes)
+                        .map_err(|e| format!("invalid image payload: {e}"))?;
+                    let pre = preprocess_image(&rgb, &preprocess)
+                        .map_err(|e| format!("image preprocess failed: {e}"))?;
+                    let (embeddings, _ms) = encoder
+                        .encode_image(&pre)
+                        .map_err(|e| format!("vision encoder failed: {e}"))?;
+                    if embeddings.is_empty() || !embeddings.iter().all(|v| v.is_finite()) {
+                        return Err(
+                            "vision encoder produced empty or non-finite embeddings".into()
+                        );
+                    }
+                    if llm_hidden_size == 0 || !embeddings.len().is_multiple_of(llm_hidden_size) {
+                        return Err("vision encoder output dimension mismatch".into());
+                    }
+                    let num_tokens = embeddings.len() / llm_hidden_size;
+                    Ok((num_tokens, embeddings))
+                })();
+                let _ = reply_tx.send(res);
+            }
+        });
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                tx: Mutex::new(job_tx),
+            }),
+            Ok(Err(e)) => Err(e.into()),
+            Err(_) => Err("vision encoder worker thread terminated during init".into()),
+        }
+    }
+
+    /// Decodes an image buffer (PNG/BMP/PPM), preprocesses patches, runs the
+    /// GPU vision encoder + projector, and validates finite projected embeddings.
+    /// Returns `(num_visual_tokens, projected_embeddings)`.
+    pub fn encode_image_bytes(&self, bytes: &[u8]) -> Result<(usize, Vec<f32>), String> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.tx
+            .lock()
+            .unwrap()
+            .send((bytes.to_vec(), reply_tx))
+            .map_err(|_| "vision encoder worker stopped".to_owned())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "vision encoder worker dropped response".to_owned())?
+    }
+}
+
+/// Wire protocol used to format the HTTP/SSE response for a `Completion` job.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ApiProtocol {
+    #[default]
+    OpenAi,
+    Anthropic,
+}
+
+/// Polymorphic structured decoding constraint wired into `GenerateOptions`.
+pub enum DecodeConstraint {
+    JsonSchema(JsonSchemaConstraint),
+    Gbnf(GbnfGrammar),
+    Regex(RegexConstraint),
+    ToolCall(ToolCallConstraint),
+}
+
+impl DecodeConstraint {
+    pub fn as_logit_constraint(&self) -> &dyn LogitConstraint {
+        match self {
+            Self::JsonSchema(c) => c,
+            Self::Gbnf(c) => c,
+            Self::Regex(c) => c,
+            Self::ToolCall(c) => c,
+        }
+    }
+
+    pub fn is_tool_call(&self) -> bool {
+        matches!(self, Self::ToolCall(_))
+    }
+}
+
 pub struct Completion {
     pub timeout_ms: Option<u64>,
-    constraint: Option<JsonSchemaConstraint>,
-    bias: std::collections::HashMap<usize, f32>,
+    pub constraint: Option<DecodeConstraint>,
+    pub advanced: SamplingParams,
+    pub logprobs: bool,
+    pub requested_top_logprobs: usize,
+    pub explicit_seed: Option<u64>,
+    pub stream_options: Option<StreamOptions>,
+    pub enable_thinking: Option<bool>,
+    pub protocol: ApiProtocol,
+    pub cors_headers: String,
+    pub visual_embeddings: Vec<Vec<f32>>,
     model: Option<String>,
-    policy: GenerateParams,
-    prompt: String,
+    pub policy: GenerateParams,
+    pub prompt: String,
     pub speculative: Option<bool>,
     chat: bool,
     stream: bool,
 }
 impl Completion {
-    pub(crate) fn use_speculative(&self, default: bool) -> bool {
-        self.speculative.unwrap_or(default) && self.constraint.is_none() && self.bias.is_empty()
+    pub fn has_advanced(&self) -> bool {
+        !self.advanced.logit_bias.is_empty()
+            || self.advanced.dry_multiplier != 0.0
+            || self.advanced.min_p != 0.0
+            || self.advanced.typical_p != 1.0
+            || self.advanced.xtc_probability != 0.0
+            || self.advanced.mirostat_v2
+            || self.advanced.top_logprobs != 0
+            || self.logprobs
     }
-    fn generation_options<'a>(
-        bias: &mut std::collections::HashMap<usize, f32>,
-        constraint: Option<&'a JsonSchemaConstraint>,
+    pub fn use_speculative(&self, default: bool) -> bool {
+        self.speculative.unwrap_or(default)
+            && self.visual_embeddings.is_empty()
+            && self.constraint.is_none()
+            && !self.has_advanced()
+            && self.policy.repetition_penalty == 1.0
+    }
+    pub fn generation_options<'a>(
+        advanced: &mut SamplingParams,
+        logprobs: bool,
+        constraint: Option<&'a DecodeConstraint>,
     ) -> GenerateOptions<'a> {
+        let active = !advanced.logit_bias.is_empty()
+            || advanced.dry_multiplier != 0.0
+            || advanced.min_p != 0.0
+            || advanced.typical_p != 1.0
+            || advanced.xtc_probability != 0.0
+            || advanced.mirostat_v2
+            || advanced.top_logprobs != 0
+            || logprobs;
         GenerateOptions {
-            advanced: (!bias.is_empty()).then(|| voltasass_engine::sampling::SamplingParams {
-                logit_bias: std::mem::take(bias),
-                ..Default::default()
+            advanced: active.then(|| {
+                let mut cfg = std::mem::take(advanced);
+                if logprobs && cfg.top_logprobs == 0 {
+                    cfg.top_logprobs = 1;
+                }
+                cfg
             }),
-            constraint: constraint.map(|c| c as &dyn LogitConstraint),
+            constraint: constraint.map(DecodeConstraint::as_logit_constraint),
             ..Default::default()
         }
     }
@@ -206,7 +447,8 @@ impl Completion {
             return Err(("404 Not Found", "requested model is not loaded"));
         }
         if self
-            .bias
+            .advanced
+            .logit_bias
             .keys()
             .any(|id| *id >= vocab || tok.tokenizer.token_bytes(*id).is_err())
         {
@@ -226,115 +468,435 @@ impl Completion {
         }
         Ok(ids)
     }
-    pub fn parse(body: &str, chat: bool, kind: ModelType) -> Result<Self, &'static str> {
-        let json = parse(body)?;
-        let obj = json.object()?;
+    pub fn parse(body: &str, chat: bool, kind: ModelType) -> Result<Self, String> {
+        Self::parse_with_context(body, chat, kind, None, None)
+    }
+
+    pub fn parse_with_context(
+        body: &str,
+        chat: bool,
+        kind: ModelType,
+        chat_template: Option<&ChatTemplate>,
+        vision: Option<&VisionRuntime>,
+    ) -> Result<Self, String> {
+        let json = parse(body).map_err(str::to_owned)?;
+        let obj = json.object().map_err(str::to_owned)?;
         let model = obj
             .get("model")
+            .filter(|v| !matches!(v, Json::Null))
             .map(Json::text)
-            .transpose()?
+            .transpose()
+            .map_err(str::to_owned)?
             .map(str::to_owned);
         let mut policy = GenerateParams::default();
-        if let Some(j) = obj.get("max_tokens") {
-            policy.max_tokens = j.number()?.parse().map_err(|_| "invalid max_tokens")?;
+        if let Some(n) =
+            parse_usize_field(obj, "max_tokens", "invalid max_tokens").map_err(str::to_owned)?
+        {
+            if n == 0 {
+                return Err("max_tokens must be positive".into());
+            }
+            policy.max_tokens = n;
+        }
+        if let Some(n) =
+            parse_usize_field(obj, "max_completion_tokens", "invalid max_completion_tokens")
+                .map_err(str::to_owned)?
+        {
+            if n == 0 {
+                return Err("max_completion_tokens must be positive".into());
+            }
+            policy.max_tokens = n;
         }
         if policy.max_tokens == 0 {
-            return Err("max_tokens must be positive");
+            return Err("max_tokens must be positive".into());
         }
-        if let Some(j) = obj.get("temperature") {
-            policy.sampler.temperature = j.number()?.parse().map_err(|_| "invalid temperature")?;
+        if let Some(j) = obj.get("temperature").filter(|v| !matches!(v, Json::Null)) {
+            policy.sampler.temperature = j
+                .number()
+                .map_err(str::to_owned)?
+                .parse()
+                .map_err(|_| "invalid temperature".to_owned())?;
         }
-        if let Some(j) = obj.get("top_p") {
-            policy.sampler.top_p = j.number()?.parse().map_err(|_| "invalid top_p")?;
+        if let Some(j) = obj.get("top_p").filter(|v| !matches!(v, Json::Null)) {
+            policy.sampler.top_p = j
+                .number()
+                .map_err(str::to_owned)?
+                .parse()
+                .map_err(|_| "invalid top_p".to_owned())?;
         }
-        if let Some(j) = obj.get("top_k") {
-            policy.sampler.top_k = j.number()?.parse().map_err(|_| "invalid top_k")?;
+        if let Some(j) = obj.get("top_k").filter(|v| !matches!(v, Json::Null)) {
+            policy.sampler.top_k = j
+                .number()
+                .map_err(str::to_owned)?
+                .parse()
+                .map_err(|_| "invalid top_k".to_owned())?;
         }
-        policy.sampler.validate()?;
+        policy.sampler.validate().map_err(str::to_owned)?;
+
+        let explicit_seed = match obj.get("seed") {
+            None | Some(Json::Null) => None,
+            Some(v) => Some(
+                v.number()
+                    .map_err(str::to_owned)?
+                    .parse::<u64>()
+                    .map_err(|_| "invalid seed".to_owned())?,
+            ),
+        };
+        if let Some(seed) = explicit_seed {
+            policy.sampler.seed = seed;
+        }
+
+        if let Some(rp) = parse_f32_field(obj, "repetition_penalty", "invalid repetition_penalty")
+            .map_err(str::to_owned)?
+        {
+            if !rp.is_finite() || rp < 1.0 {
+                return Err("repetition_penalty must be finite and >= 1.0".into());
+            }
+            policy.repetition_penalty = rp;
+        }
+
+        let mut advanced = SamplingParams::default();
+        if let Some(v) = parse_f32_field(obj, "min_p", "invalid min_p").map_err(str::to_owned)? {
+            if !(0.0..=1.0).contains(&v) {
+                return Err("min_p must be in [0.0, 1.0]".into());
+            }
+            advanced.min_p = v;
+        }
+        if let Some(v) =
+            parse_f32_field(obj, "typical_p", "invalid typical_p").map_err(str::to_owned)?
+        {
+            if !(0.0..=1.0).contains(&v) {
+                return Err("typical_p must be in [0.0, 1.0]".into());
+            }
+            advanced.typical_p = v;
+        }
+        if let Some(v) = parse_f32_field(obj, "dry_multiplier", "invalid dry_multiplier")
+            .map_err(str::to_owned)?
+        {
+            if !v.is_finite() || v < 0.0 {
+                return Err("dry_multiplier must be finite and >= 0.0".into());
+            }
+            advanced.dry_multiplier = v;
+        }
+        if let Some(v) =
+            parse_f32_field(obj, "dry_base", "invalid dry_base").map_err(str::to_owned)?
+        {
+            if !v.is_finite() || v < 1.0 {
+                return Err("dry_base must be finite and >= 1.0".into());
+            }
+            advanced.dry_base = v;
+        }
+        if let Some(v) =
+            parse_usize_field(obj, "dry_allowed_length", "invalid dry_allowed_length")
+                .map_err(str::to_owned)?
+        {
+            advanced.dry_allowed_length = v;
+        }
+        if let Some(v) = parse_f32_field(obj, "xtc_threshold", "invalid xtc_threshold")
+            .map_err(str::to_owned)?
+        {
+            if !(0.0..=1.0).contains(&v) {
+                return Err("xtc_threshold must be in [0.0, 1.0]".into());
+            }
+            advanced.xtc_threshold = v;
+        }
+        if let Some(v) = parse_f32_field(obj, "xtc_probability", "invalid xtc_probability")
+            .map_err(str::to_owned)?
+        {
+            if !(0.0..=1.0).contains(&v) {
+                return Err("xtc_probability must be in [0.0, 1.0]".into());
+            }
+            advanced.xtc_probability = v;
+        }
+        if let Some(mode) = parse_usize_field(obj, "mirostat_mode", "invalid mirostat_mode")
+            .map_err(str::to_owned)?
+        {
+            match mode {
+                0 => advanced.mirostat_v2 = false,
+                2 => advanced.mirostat_v2 = true,
+                _ => return Err("mirostat_mode must be 0 or 2".into()),
+            }
+        }
+        if let Some(v) =
+            parse_f32_field(obj, "mirostat_tau", "invalid mirostat_tau").map_err(str::to_owned)?
+        {
+            if !v.is_finite() || v <= 0.0 {
+                return Err("mirostat_tau must be finite and > 0.0".into());
+            }
+            advanced.mirostat_tau = v;
+        }
+        if let Some(v) =
+            parse_f32_field(obj, "mirostat_eta", "invalid mirostat_eta").map_err(str::to_owned)?
+        {
+            if !v.is_finite() || v <= 0.0 {
+                return Err("mirostat_eta must be finite and > 0.0".into());
+            }
+            advanced.mirostat_eta = v;
+        }
+
+        let explicit_logprobs = match obj.get("logprobs") {
+            None | Some(Json::Null) => None,
+            Some(Json::Bool(b)) => Some(*b),
+            _ => return Err("logprobs must be boolean".into()),
+        };
+        let requested_top_logprobs =
+            parse_usize_field(obj, "top_logprobs", "invalid top_logprobs")
+                .map_err(str::to_owned)?
+                .unwrap_or(0);
+        if requested_top_logprobs > 20 {
+            return Err("top_logprobs must be between 0 and 20".into());
+        }
+        if explicit_logprobs == Some(false) && requested_top_logprobs > 0 {
+            return Err("top_logprobs requires logprobs=true".into());
+        }
+        let logprobs = explicit_logprobs.unwrap_or(requested_top_logprobs > 0);
+        advanced.top_logprobs = requested_top_logprobs;
+
         match obj.get("stop") {
             None | Some(Json::Null) => {}
             Some(Json::String(s)) => policy.stop_sequences.push(s.clone()),
             Some(j) => {
-                for s in j.array()? {
-                    policy.stop_sequences.push(s.text()?.into())
+                for s in j.array().map_err(str::to_owned)? {
+                    policy
+                        .stop_sequences
+                        .push(s.text().map_err(str::to_owned)?.into())
                 }
             }
         }
         if policy.stop_sequences.len() > 4 || policy.stop_sequences.iter().any(String::is_empty) {
-            return Err("expected at most four nonempty stop sequences");
+            return Err("expected at most four nonempty stop sequences".into());
         }
-        if let Some(n) = obj.get("n") {
-            if n.number()? != "1" {
-                return Err("only n=1 is supported");
+        if let Some(n) = obj.get("n").filter(|v| !matches!(v, Json::Null)) {
+            if n.number().map_err(str::to_owned)? != "1" {
+                return Err("only n=1 is supported".into());
             }
         }
         let stream = match obj.get("stream") {
-            None => false,
+            None | Some(Json::Null) => false,
             Some(Json::Bool(b)) => *b,
-            _ => return Err("stream must be boolean"),
+            _ => return Err("stream must be boolean".into()),
+        };
+        let stream_options = match obj.get("stream_options") {
+            None | Some(Json::Null) => None,
+            Some(v) => {
+                if !stream {
+                    return Err("stream_options requires stream=true".into());
+                }
+                let so = v.object().map_err(str::to_owned)?;
+                let include_usage = match so.get("include_usage") {
+                    None | Some(Json::Null) => false,
+                    Some(Json::Bool(b)) => *b,
+                    _ => return Err("stream_options.include_usage must be boolean".into()),
+                };
+                Some(StreamOptions { include_usage })
+            }
         };
         let speculative = match obj.get("speculative") {
-            None => None,
+            None | Some(Json::Null) => None,
             Some(Json::Bool(b)) => Some(*b),
-            _ => return Err("speculative must be boolean"),
+            _ => return Err("speculative must be boolean".into()),
         };
+
+        let mut enable_thinking = match obj.get("chat_template_kwargs") {
+            None | Some(Json::Null) => None,
+            Some(v) => match v.object().map_err(str::to_owned)?.get("enable_thinking") {
+                None | Some(Json::Null) => None,
+                Some(Json::Bool(b)) => Some(*b),
+                _ => return Err("chat_template_kwargs.enable_thinking must be boolean".into()),
+            },
+        };
+        match obj.get("enable_thinking") {
+            None | Some(Json::Null) => {}
+            Some(Json::Bool(b)) => enable_thinking = Some(*b),
+            _ => return Err("enable_thinking must be boolean".into()),
+        }
+
+        let mut visual_embeddings = Vec::new();
+        let mut auto_tool_constraint: Option<ToolCallConstraint> = None;
+
         let prompt = if chat {
-            let a = obj.get("messages").ok_or("missing messages")?.array()?;
-            if a.is_empty() {
-                return Err("messages is empty");
+            let raw_msgs = obj.get("messages").ok_or("missing messages")?;
+            let mm_msgs = parse_multimodal_messages(raw_msgs).map_err(|e| e.to_string())?;
+            if mm_msgs.is_empty() {
+                return Err("messages is empty".into());
             }
-            let mut messages = Vec::new();
-            for m in a {
-                let m = m.object()?;
-                let role = m.get("role").ok_or("missing role")?.text()?;
-                if !matches!(role, "developer" | "system" | "user" | "assistant" | "tool") {
-                    return Err("invalid message role");
+            for m in &mm_msgs {
+                if !matches!(
+                    m.role.as_str(),
+                    "developer" | "system" | "user" | "assistant" | "tool"
+                ) {
+                    return Err("invalid message role".into());
                 }
-                messages.push(ChatMessage {
-                    role,
-                    content: m.get("content").ok_or("missing content")?.text()?,
-                });
             }
-            match kind {
-                ModelType::Llama => chat::llama3(&messages),
-                ModelType::Qwen3 => chat::chatml(&messages, Some(false)),
-                _ => chat::chatml(&messages, None),
+            let total_images: usize = mm_msgs.iter().map(|m| m.image_count()).sum();
+            let owned_text_msgs: Vec<(String, String)> = if total_images > 0 {
+                let Some(v_rt) = vision else {
+                    return Err(
+                        "image_url input requires --mmproj <path> vision projector to be configured"
+                            .into(),
+                    );
+                };
+                let mut token_counts = Vec::with_capacity(total_images);
+                for m in &mm_msgs {
+                    for part in &m.parts {
+                        if let ContentPart::ImageUrl { source, .. } = part {
+                            match source {
+                                ImageSource::DataUri { bytes, .. } => {
+                                    let (num_tokens, embs) = v_rt.encode_image_bytes(bytes)?;
+                                    token_counts.push(num_tokens);
+                                    visual_embeddings.push(embs);
+                                }
+                                ImageSource::RemoteUrl(_) => {
+                                    return Err(
+                                        "remote http(s) image URLs are not supported; use data:image/...;base64,..."
+                                            .into(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                let expanded = expand_image_placeholders(
+                    &mm_msgs,
+                    &token_counts,
+                    &VisionPlaceholderTemplate::qwen_vl(),
+                )
+                .map_err(|e| e.to_string())?;
+                expanded
+                    .messages
+                    .into_iter()
+                    .map(|m| (m.role, m.content))
+                    .collect()
+            } else {
+                mm_msgs
+                    .into_iter()
+                    .map(|m| {
+                        let mut text = String::new();
+                        for part in m.parts {
+                            if let ContentPart::Text(s) = part {
+                                text.push_str(&s);
+                            }
+                        }
+                        (m.role, text)
+                    })
+                    .collect()
+            };
+            let messages: Vec<ChatMessage<'_>> = owned_text_msgs
+                .iter()
+                .map(|(role, content)| ChatMessage {
+                    role: role.as_str(),
+                    content: content.as_str(),
+                })
+                .collect();
+
+            let tools_val = obj.get("tools").filter(|v| !matches!(v, Json::Null));
+            let tool_choice_val = obj.get("tool_choice").filter(|v| !matches!(v, Json::Null));
+            let tools = match tools_val {
+                None => Vec::new(),
+                Some(v) => parse_tools(v).map_err(str::to_owned)?,
+            };
+            let tool_choice = match tool_choice_val {
+                None => ToolChoice::Auto,
+                Some(v) => parse_tool_choice(v, &tools).map_err(str::to_owned)?,
+            };
+            if !tools.is_empty()
+                && matches!(tool_choice, ToolChoice::Required | ToolChoice::Function(_))
+            {
+                let tools_json = tools_val.unwrap().to_json_string();
+                let tc_json = tool_choice_val.map(Json::to_json_string);
+                if let ToolConstraintPlan::Required(tc) =
+                    build_tool_constraint_from_json(&tools_json, tc_json.as_deref())
+                        .map_err(|e| e.to_string())?
+                {
+                    auto_tool_constraint = Some(tc);
+                }
             }
+            let render_opts = ChatRenderOptions {
+                enable_thinking,
+                tools,
+                tool_choice,
+            };
+            render_chat_with_template(&messages, kind, &render_opts, chat_template)
         } else {
             obj.get("prompt")
                 .ok_or("missing prompt")?
-                .text()?
+                .text()
+                .map_err(str::to_owned)?
                 .to_string()
         };
         if prompt.is_empty() {
-            return Err("empty prompt");
+            return Err("empty prompt".into());
         }
-        let constraint = obj
+
+        let rf_constraint = obj
             .get("response_format")
+            .filter(|v| !matches!(v, Json::Null))
             .map(response_format)
-            .transpose()?
-            .flatten();
-        let mut bias = std::collections::HashMap::new();
-        if let Some(v) = obj.get("logit_bias") {
-            for (k, v) in v.object()? {
-                let id = k.parse().map_err(|_| "invalid logit_bias token id")?;
+            .transpose()
+            .map_err(str::to_owned)?
+            .flatten()
+            .map(DecodeConstraint::JsonSchema);
+        let gbnf_constraint = match obj.get("grammar") {
+            None | Some(Json::Null) => None,
+            Some(Json::String(g)) => Some(DecodeConstraint::Gbnf(
+                GbnfGrammar::parse(g).map_err(|e| format!("invalid GBNF grammar: {e}"))?,
+            )),
+            _ => return Err("grammar must be a string".into()),
+        };
+        let regex_constraint = match obj.get("regex") {
+            None | Some(Json::Null) => None,
+            Some(Json::String(r)) => Some(DecodeConstraint::Regex(
+                RegexConstraint::new(r).map_err(|e| format!("invalid regex: {e}"))?,
+            )),
+            _ => return Err("regex must be a string".into()),
+        };
+        let explicit_count = usize::from(rf_constraint.is_some())
+            + usize::from(gbnf_constraint.is_some())
+            + usize::from(regex_constraint.is_some());
+        if explicit_count > 1 {
+            return Err("specify at most one of response_format, grammar, or regex".into());
+        }
+        let constraint = rf_constraint
+            .or(gbnf_constraint)
+            .or(regex_constraint)
+            .or_else(|| auto_tool_constraint.map(DecodeConstraint::ToolCall));
+
+        if let Some(v) = obj.get("logit_bias").filter(|v| !matches!(v, Json::Null)) {
+            for (k, v) in v.object().map_err(str::to_owned)? {
+                let id = k
+                    .parse()
+                    .map_err(|_| "invalid logit_bias token id".to_owned())?;
                 let value = v
-                    .number()?
+                    .number()
+                    .map_err(str::to_owned)?
                     .parse::<f32>()
-                    .map_err(|_| "invalid logit_bias value")?;
+                    .map_err(|_| "invalid logit_bias value".to_owned())?;
                 if !(-100.0..=100.0).contains(&value) {
-                    return Err("logit_bias must be between -100 and 100");
+                    return Err("logit_bias must be between -100 and 100".into());
                 }
-                bias.insert(id, value);
+                advanced.logit_bias.insert(id, value);
             }
         }
         let timeout_ms = obj
             .get("timeout_ms")
-            .map(|v| v.number()?.parse::<u64>().map_err(|_| "invalid timeout_ms"))
+            .filter(|v| !matches!(v, Json::Null))
+            .map(|v| {
+                v.number()
+                    .map_err(str::to_owned)?
+                    .parse::<u64>()
+                    .map_err(|_| "invalid timeout_ms".to_owned())
+            })
             .transpose()?;
         Ok(Self {
             timeout_ms,
-            bias,
+            advanced,
+            logprobs,
+            requested_top_logprobs,
+            explicit_seed,
+            stream_options,
+            enable_thinking,
+            protocol: ApiProtocol::OpenAi,
+            cors_headers: String::new(),
+            visual_embeddings,
             constraint,
             model,
             speculative,
@@ -342,6 +904,135 @@ impl Completion {
             prompt,
             chat,
             stream,
+        })
+    }
+
+    /// Converts a parsed Anthropic `/v1/messages` request (already adapted into
+    /// `OpenAiChatRequest` via `prod_middleware::anthropic_to_openai_request`)
+    /// into a `Completion` job that runs through the standard inference scheduler.
+    pub fn from_anthropic_openai(
+        oa: &OpenAiChatRequest,
+        kind: ModelType,
+        chat_template: Option<&ChatTemplate>,
+    ) -> Result<Self, String> {
+        let mut policy = GenerateParams::default();
+        if let Some(n) = oa.max_tokens {
+            if n == 0 {
+                return Err("max_tokens must be positive".into());
+            }
+            policy.max_tokens = n as usize;
+        }
+        if let Some(t) = oa.temperature {
+            policy.sampler.temperature = t;
+        }
+        if let Some(p) = oa.top_p {
+            policy.sampler.top_p = p;
+        }
+        policy.sampler.validate().map_err(str::to_owned)?;
+        if oa.stop.len() > 4 || oa.stop.iter().any(String::is_empty) {
+            return Err("expected at most four nonempty stop_sequences".into());
+        }
+        policy.stop_sequences = oa.stop.clone();
+
+        if oa.messages.is_empty() {
+            return Err("messages is empty".into());
+        }
+        let owned_msgs: Vec<(String, String)> = oa
+            .messages
+            .iter()
+            .map(|m| (m.role.clone(), m.content.clone().unwrap_or_default()))
+            .collect();
+        let messages: Vec<ChatMessage<'_>> = owned_msgs
+            .iter()
+            .map(|(role, content)| ChatMessage {
+                role: role.as_str(),
+                content: content.as_str(),
+            })
+            .collect();
+
+        let tools: Vec<ToolDefinition> = oa
+            .tools
+            .iter()
+            .map(|t| {
+                let mut fn_obj = std::collections::BTreeMap::new();
+                fn_obj.insert("name".to_owned(), JsonValue::String(t.name.clone()));
+                if let Some(desc) = &t.description {
+                    fn_obj.insert("description".to_owned(), JsonValue::String(desc.clone()));
+                }
+                fn_obj.insert("parameters".to_owned(), t.parameters.clone());
+                let mut wrapper = std::collections::BTreeMap::new();
+                wrapper.insert("type".to_owned(), JsonValue::String("function".to_owned()));
+                wrapper.insert("function".to_owned(), JsonValue::Object(fn_obj));
+                ToolDefinition {
+                    name: t.name.clone(),
+                    raw_json: JsonValue::Object(wrapper).to_json_string(),
+                }
+            })
+            .collect();
+
+        let tool_choice = match &oa.tool_choice {
+            None | Some(OpenAiToolChoice::Auto) => ToolChoice::Auto,
+            Some(OpenAiToolChoice::None) => ToolChoice::None,
+            Some(OpenAiToolChoice::Required) => ToolChoice::Required,
+            Some(OpenAiToolChoice::Function(name)) => ToolChoice::Function(name.clone()),
+        };
+
+        let mut constraint = None;
+        if !tools.is_empty()
+            && matches!(tool_choice, ToolChoice::Required | ToolChoice::Function(_))
+        {
+            let tools_json = format!(
+                "[{}]",
+                tools
+                    .iter()
+                    .map(|t| t.raw_json.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            let tc_json = match &tool_choice {
+                ToolChoice::Required => Some("\"required\"".to_owned()),
+                ToolChoice::Function(name) => Some(format!(
+                    r#"{{"type":"function","function":{{"name":{}}}}}"#,
+                    quote(name)
+                )),
+                _ => None,
+            };
+            if let ToolConstraintPlan::Required(tc) =
+                build_tool_constraint_from_json(&tools_json, tc_json.as_deref())
+                    .map_err(|e| e.to_string())?
+            {
+                constraint = Some(DecodeConstraint::ToolCall(tc));
+            }
+        }
+
+        let render_opts = ChatRenderOptions {
+            enable_thinking: oa.enable_thinking,
+            tools,
+            tool_choice,
+        };
+        let prompt = render_chat_with_template(&messages, kind, &render_opts, chat_template);
+        if prompt.is_empty() {
+            return Err("empty prompt".into());
+        }
+
+        Ok(Self {
+            timeout_ms: None,
+            constraint,
+            advanced: SamplingParams::default(),
+            logprobs: false,
+            requested_top_logprobs: 0,
+            explicit_seed: None,
+            stream_options: None,
+            enable_thinking: oa.enable_thinking,
+            protocol: ApiProtocol::Anthropic,
+            cors_headers: String::new(),
+            visual_embeddings: Vec::new(),
+            model: Some(oa.model.clone()),
+            policy,
+            prompt,
+            speculative: None,
+            chat: true,
+            stream: oa.stream,
         })
     }
 }
@@ -535,6 +1226,7 @@ struct ChatOutput {
     content: String,
     reasoning: String,
     calls: Vec<String>,
+    structured_calls: Vec<OpenAiToolCall>,
     num_calls: usize,
 }
 impl ChatOutput {
@@ -569,6 +1261,11 @@ impl ChatOutput {
                     quote(&call.arguments_json)
                 );
                 if !stream {
+                    self.structured_calls.push(OpenAiToolCall {
+                        id: call.id,
+                        name: call.name,
+                        arguments: call.arguments_json,
+                    });
                     self.calls.push(format!("{{{fields}}}"));
                     return None;
                 }
@@ -611,7 +1308,7 @@ pub trait CachedSession {
         ids: &[usize],
         params: &GenerateParams,
         options: GenerateOptions<'_>,
-        emit: &mut dyn FnMut(&str) -> bool,
+        emit: &mut dyn FnMut(GenerationEvent<'_>) -> bool,
     ) -> Result<Generation, Box<dyn Error>>;
 }
 impl CachedSession for Session<'_> {
@@ -620,18 +1317,274 @@ impl CachedSession for Session<'_> {
         ids: &[usize],
         params: &GenerateParams,
         options: GenerateOptions<'_>,
-        emit: &mut dyn FnMut(&str) -> bool,
+        emit: &mut dyn FnMut(GenerationEvent<'_>) -> bool,
     ) -> Result<Generation, Box<dyn Error>> {
-        self.generate_stream_with_options(ids, params, options, |event| match event {
-            GenerationEvent::Content(s) => emit(s),
-            _ => true,
-        })
+        self.generate_stream_with_options(ids, params, options, emit)
     }
 }
 pub enum Backend<'a> {
     Cached(&'a mut dyn CachedSession),
+    Multimodal(&'a mut QwenModel),
     Ngram(&'a mut QwenModel, usize),
+    Hybrid(&'a mut HybridModel),
+    Qwen4(&'a mut Qwen4Model, SpeculativeMethod),
 }
+
+const GGUF_EOS_TOKEN_IDS: [usize; 2] = [248046, 248044];
+
+fn format_logprob_f32(v: f32) -> String {
+    if v.is_finite() {
+        format!("{v}")
+    } else {
+        "null".into()
+    }
+}
+
+fn format_bytes_array(bytes: &[u8]) -> String {
+    let mut out = String::from("[");
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&b.to_string());
+    }
+    out.push(']');
+    out
+}
+
+fn format_chat_logprob_entry(lp: &TokenLogprob, tok: &dyn TokenBytes, top_k: usize) -> String {
+    let bytes = tok.token_bytes(lp.token_id).unwrap_or(&[]);
+    let token = String::from_utf8_lossy(bytes);
+    let mut top = String::new();
+    for (i, &(id, prob)) in lp.top_logprobs.iter().take(top_k).enumerate() {
+        if i > 0 {
+            top.push(',');
+        }
+        let tb = tok.token_bytes(id).unwrap_or(&[]);
+        let ts = String::from_utf8_lossy(tb);
+        top.push_str(&format!(
+            r#"{{"token":{},"logprob":{},"bytes":{}}}"#,
+            quote(&ts),
+            format_logprob_f32(prob),
+            format_bytes_array(tb)
+        ));
+    }
+    format!(
+        r#"{{"token":{},"logprob":{},"bytes":{},"top_logprobs":[{top}]}}"#,
+        quote(&token),
+        format_logprob_f32(lp.logprob),
+        format_bytes_array(bytes)
+    )
+}
+
+fn format_text_logprobs(entries: &[TokenLogprob], tok: &dyn TokenBytes, top_k: usize) -> String {
+    let mut tokens = String::new();
+    let mut probs = String::new();
+    let mut tops = String::new();
+    for (i, lp) in entries.iter().enumerate() {
+        if i > 0 {
+            tokens.push(',');
+            probs.push(',');
+            tops.push(',');
+        }
+        let bytes = tok.token_bytes(lp.token_id).unwrap_or(&[]);
+        tokens.push_str(&quote(&String::from_utf8_lossy(bytes)));
+        probs.push_str(&format_logprob_f32(lp.logprob));
+        let mut map = String::from("{");
+        for (j, &(id, prob)) in lp.top_logprobs.iter().take(top_k).enumerate() {
+            if j > 0 {
+                map.push(',');
+            }
+            let tb = tok.token_bytes(id).unwrap_or(&[]);
+            map.push_str(&format!(
+                "{}:{}",
+                quote(&String::from_utf8_lossy(tb)),
+                format_logprob_f32(prob)
+            ));
+        }
+        map.push('}');
+        tops.push_str(&map);
+    }
+    format!(r#","logprobs":{{"tokens":[{tokens}],"token_logprobs":[{probs}],"top_logprobs":[{tops}]}}"#)
+}
+
+fn first_stop_pos(bytes: &[u8], stops: &[String]) -> Option<usize> {
+    stops
+        .iter()
+        .filter_map(|s| bytes.windows(s.len()).position(|w| w == s.as_bytes()))
+        .min()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_multimodal(
+    model: &mut QwenModel,
+    tok: &dyn TokenBytes,
+    ids: &[usize],
+    visual_embeddings: &[Vec<f32>],
+    params: &GenerateParams,
+    options: GenerateOptions<'_>,
+    emit: &mut impl FnMut(GenerationEvent<'_>) -> bool,
+) -> Result<Generation, Box<dyn Error>> {
+    let cfg = model.config();
+    if ids.is_empty()
+        || ids
+            .len()
+            .checked_add(params.max_tokens.saturating_sub(1))
+            .is_none_or(|n| n > cfg.max_seq_len)
+    {
+        return Err("empty or oversized multimodal generation request".into());
+    }
+    if params.max_tokens == 0 {
+        return Ok(Generation {
+            tokens: Vec::new(),
+            reason: StopReason::MaxTokens,
+            reused: 0,
+            prefilled: 0,
+        });
+    }
+    let total_floats: usize = visual_embeddings.iter().map(Vec::len).sum();
+    let mut flat_visual = Vec::with_capacity(total_floats);
+    for emb in visual_embeddings {
+        flat_visual.extend_from_slice(emb);
+    }
+    let special = VisionSpecialTokens::qwen_vl_default();
+    let mut decoder = GenerationDecoder::new(
+        tok,
+        cfg.vocab_size,
+        &cfg.eos_token_ids,
+        ids,
+        params,
+        options,
+    )?;
+    let mut logits = model.prefill_with_visual_embeddings_logits(ids, &flat_visual, special)?;
+    let mut tokens = Vec::with_capacity(params.max_tokens);
+    let mut reason;
+    loop {
+        let (id, stop) = decoder.step(&mut logits, &mut *emit)?;
+        if let Some(StopReason::Eos(eos_id)) = stop {
+            reason = StopReason::Eos(eos_id);
+            break;
+        }
+        tokens.push(id);
+        if let Some(stop_reason) = stop {
+            reason = stop_reason;
+            break;
+        }
+        if tokens.len() >= params.max_tokens {
+            reason = StopReason::MaxTokens;
+            break;
+        }
+        let pos = ids.len() + tokens.len() - 1;
+        logits = model.forward_token(id, pos)?;
+    }
+    if matches!(reason, StopReason::Eos(_) | StopReason::MaxTokens) {
+        if let Some(stop_reason) = decoder.finish(&mut *emit)? {
+            reason = stop_reason;
+        }
+    }
+    Ok(Generation {
+        tokens,
+        reason,
+        reused: 0,
+        prefilled: ids.len(),
+    })
+}
+
+fn stream_qwen4(
+    model: &mut Qwen4Model,
+    tok: &dyn TokenBytes,
+    ids: &[usize],
+    params: &GenerateParams,
+    spec_method: SpeculativeMethod,
+    emit: &mut impl FnMut(GenerationEvent<'_>) -> bool,
+) -> Result<(Generation, Option<SpeculativeStats>), Box<dyn Error>> {
+    let run = model.generate_with_spec(ids, params.max_tokens, spec_method)?;
+    let mut tokens = Vec::with_capacity(run.tokens.len());
+    let mut pending = Vec::new();
+    let mut reason = StopReason::MaxTokens;
+    for &id in &run.tokens {
+        if GGUF_EOS_TOKEN_IDS.contains(&id) || params.eos_token_ids.contains(&id) {
+            reason = StopReason::Eos(id);
+            break;
+        }
+        tokens.push(id);
+        pending.extend_from_slice(tok.token_bytes(id)?);
+        if let Some(hit) = first_stop_pos(&pending, &params.stop_sequences) {
+            if hit > 0 && !emit(GenerationEvent::Content(&String::from_utf8_lossy(
+                &pending[..hit],
+            ))) {
+                reason = StopReason::Cancelled;
+            } else {
+                reason = StopReason::StopSequence;
+            }
+            pending.clear();
+            break;
+        }
+        let hold = params
+            .stop_sequences
+            .iter()
+            .filter_map(|s| {
+                (1..=pending.len().min(s.len().saturating_sub(1)))
+                    .rev()
+                    .find(|&n| pending.ends_with(&s.as_bytes()[..n]))
+            })
+            .max()
+            .unwrap_or(0);
+        let mut end = pending.len() - hold;
+        let mut start = 0;
+        while let Err(e) = std::str::from_utf8(&pending[start..end]) {
+            start += e.valid_up_to();
+            match e.error_len() {
+                Some(n) => start += n,
+                None => {
+                    end = start;
+                    break;
+                }
+            }
+        }
+        if end > 0 {
+            if !emit(GenerationEvent::Content(&String::from_utf8_lossy(
+                &pending[..end],
+            ))) {
+                reason = StopReason::Cancelled;
+                break;
+            }
+            pending.drain(..end);
+        }
+    }
+    if matches!(reason, StopReason::Eos(_) | StopReason::MaxTokens) && !pending.is_empty() {
+        if !emit(GenerationEvent::Content(&String::from_utf8_lossy(&pending))) {
+            reason = StopReason::Cancelled;
+        }
+    }
+    let stats = (run.proposed > 0).then(|| SpeculativeStats {
+        draft_tokens: run.proposed,
+        accepted_tokens: run.accepted,
+        verify_steps: run.steps,
+        generated_tokens: tokens.len(),
+        acceptance_rate: run.accepted as f64 / run.proposed as f64,
+        avg_tokens_per_step: if run.steps > 0 {
+            tokens.len() as f64 / run.steps as f64
+        } else {
+            1.0
+        },
+        decode_tok_s: if run.decode.as_secs_f64() > 0. {
+            tokens.len() as f64 / run.decode.as_secs_f64()
+        } else {
+            0.0
+        },
+    });
+    Ok((
+        Generation {
+            tokens,
+            reason,
+            reused: 0,
+            prefilled: ids.len(),
+        },
+        stats,
+    ))
+}
+
 pub fn generate(
     mut job: Job,
     backend: Backend<'_>,
@@ -648,6 +1601,44 @@ pub fn generate(
     result
 }
 
+/// Drive a `CachedSession` with any `TokenBytes` implementation (used by tests
+/// to validate HTTP/SSE framing, logprobs, and `stream_options` without GPU weights).
+pub fn generate_cached_with_vocab(
+    conn: &mut http::Connection,
+    request: &mut Completion,
+    session: &mut dyn CachedSession,
+    ids: &[usize],
+    tok: &dyn TokenBytes,
+    name: &str,
+    serial: u64,
+) -> io::Result<()> {
+    let metrics = Mutex::new(Metrics::default());
+    let received = Instant::now();
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let created = timestamp.as_secs();
+    if let Some(seed) = request.explicit_seed {
+        request.policy.sampler.seed = seed;
+    } else {
+        request.policy.sampler.seed = (timestamp.as_nanos() as u64) ^ serial;
+    }
+    generate_reply_inner(
+        conn,
+        request,
+        Backend::Cached(session),
+        ids,
+        &metrics,
+        tok,
+        None,
+        name,
+        serial,
+        received,
+        created,
+        || false,
+    )
+}
+
 fn generate_reply(
     job: &mut Job,
     backend: Backend<'_>,
@@ -657,31 +1648,79 @@ fn generate_reply(
     name: &str,
     serial: u64,
 ) -> io::Result<()> {
-    let ticket = &job.ticket;
-    let conn = &mut job.conn;
-    let q = &mut job.request;
-    let received = job.received;
-    let n = ids.len();
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     let created = timestamp.as_secs();
-    q.policy.sampler.seed = (timestamp.as_nanos() as u64) ^ serial;
+    if let Some(seed) = job.request.explicit_seed {
+        job.request.policy.sampler.seed = seed;
+    } else {
+        job.request.policy.sampler.seed = (timestamp.as_nanos() as u64) ^ serial;
+    }
+    tok.first.set(None);
+    let ticket = &job.ticket;
+    generate_reply_inner(
+        &mut job.conn,
+        &mut job.request,
+        backend,
+        ids,
+        metrics,
+        tok,
+        Some(&tok.first),
+        name,
+        serial,
+        job.received,
+        created,
+        || ticket.timed_out(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_reply_inner(
+    conn: &mut http::Connection,
+    q: &mut Completion,
+    backend: Backend<'_>,
+    ids: &[usize],
+    metrics: &Mutex<Metrics>,
+    tok: &dyn TokenBytes,
+    tok_first: Option<&Cell<Option<Instant>>>,
+    name: &str,
+    serial: u64,
+    received: Instant,
+    created: u64,
+    timed_out: impl Fn() -> bool,
+) -> io::Result<()> {
+    let n = ids.len();
+    let is_anthropic = q.protocol == ApiProtocol::Anthropic;
+    let is_tool_constraint = q
+        .constraint
+        .as_ref()
+        .is_some_and(DecodeConstraint::is_tool_call);
     let object = match (q.chat, q.stream) {
         (true, true) => "chat.completion.chunk",
         (true, false) => "chat.completion",
         _ => "text_completion",
     };
-    let prefix = if q.chat { "chatcmpl" } else { "cmpl" };
+    let prefix = if is_anthropic {
+        "msg"
+    } else if q.chat {
+        "chatcmpl"
+    } else {
+        "cmpl"
+    };
+    let message_id = format!("{prefix}-{created}-{serial}");
     let response = Response {
         metadata: format!(
-            r#""id":"{prefix}-{created}-{serial}","object":"{object}","created":{created},"model":{}"#,
+            r#""id":{},"object":"{object}","created":{created},"model":{}"#,
+            quote(&message_id),
             quote(name)
         ),
     };
+    let mut anth_sse = (is_anthropic && q.stream)
+        .then(|| AnthropicSseTranslator::new(&message_id, name, n as u32));
     if q.stream {
-        http::begin_sse(conn)?;
-        if q.chat {
+        http::begin_sse_with_headers(conn, &q.cors_headers)?;
+        if q.chat && !is_anthropic {
             http::event(
                 conn,
                 &response.frame(r#""delta":{"role":"assistant","content":""}"#, "null", ""),
@@ -689,16 +1728,51 @@ fn generate_reply(
         }
     }
     let mut text = String::new();
+    let mut tool_json_buf = String::new();
+    let mut constrained_tool_id = 0usize;
     let start = Instant::now();
-    tok.first.set(None);
     let mut parser = (q.chat && q.constraint.is_none()).then(ChatOutputParser::default);
     let mut output = ChatOutput::default();
     let mut first_visible = None;
     let mut wire = Vec::new();
-    let mut deliver = |event: voltasass_engine::structured::ParsedEvent<'_>| {
+    let mut chat_logprobs: Vec<String> = Vec::new();
+    let mut pending_stream_logprobs: Vec<String> = Vec::new();
+    let mut text_logprobs: Vec<TokenLogprob> = Vec::new();
+    let want_logprobs = q.logprobs;
+    let top_logprobs_k = q.requested_top_logprobs;
+
+    let mut deliver = |event: ParsedEvent<'_>, pending_lp: &mut Vec<String>| {
+        if let Some(translator) = anth_sse.as_mut() {
+            let events = match event {
+                ParsedEvent::Content(s) => translator.push(OpenAiStreamDelta::Text(s.to_owned())),
+                ParsedEvent::Reasoning(s) => {
+                    translator.push(OpenAiStreamDelta::Thinking(s.to_owned()))
+                }
+                ParsedEvent::ToolCall(call) => {
+                    let index = output.num_calls;
+                    output.num_calls += 1;
+                    let mut evs = translator.push(OpenAiStreamDelta::ToolCallStart {
+                        index,
+                        id: call.id,
+                        name: call.name,
+                    });
+                    evs.extend(translator.push(OpenAiStreamDelta::ToolCallArguments {
+                        index,
+                        partial_json: call.arguments_json,
+                    }));
+                    evs
+                }
+            };
+            for ev in events {
+                if http::raw_sse_frame(conn, &ev.to_wire_frame()).is_err() {
+                    return false;
+                }
+            }
+            return true;
+        }
         let choice = if q.chat {
             output.accept(event, q.stream)
-        } else if let voltasass_engine::structured::ParsedEvent::Content(s) = event {
+        } else if let ParsedEvent::Content(s) = event {
             if q.stream {
                 Some(format!(r#""text":{}"#, quote(s)))
             } else {
@@ -708,7 +1782,14 @@ fn generate_reply(
         } else {
             None
         };
-        choice.is_none_or(|choice| {
+        choice.is_none_or(|mut choice| {
+            if want_logprobs && q.chat && !pending_lp.is_empty() {
+                choice.push_str(&format!(
+                    r#","logprobs":{{"content":[{}]}}"#,
+                    pending_lp.join(",")
+                ));
+                pending_lp.clear();
+            }
             http::event_buffered(
                 &mut conn.socket,
                 &response.frame(&choice, "null", ""),
@@ -718,14 +1799,45 @@ fn generate_reply(
             .is_ok()
         })
     };
-    let mut emit = |delta: &str| {
-        first_visible.get_or_insert_with(Instant::now);
-        if ticket.timed_out() {
+    let mut emit_event = |ev: GenerationEvent<'_>| {
+        if timed_out() {
             return false;
         }
-        match &mut parser {
-            Some(p) => p.push(delta, &mut deliver),
-            None => deliver(voltasass_engine::structured::ParsedEvent::Content(delta)),
+        match ev {
+            GenerationEvent::Logprobs(lp) => {
+                if want_logprobs {
+                    if q.chat {
+                        let entry = format_chat_logprob_entry(&lp, tok, top_logprobs_k);
+                        if q.stream {
+                            pending_stream_logprobs.push(entry);
+                        } else {
+                            chat_logprobs.push(entry);
+                        }
+                    } else {
+                        text_logprobs.push(lp);
+                    }
+                }
+                true
+            }
+            GenerationEvent::Content(delta) => {
+                first_visible.get_or_insert_with(Instant::now);
+                if is_tool_constraint {
+                    tool_json_buf.push_str(delta);
+                    return true;
+                }
+                match &mut parser {
+                    Some(p) => p.push(delta, |ev| deliver(ev, &mut pending_stream_logprobs)),
+                    None => deliver(ParsedEvent::Content(delta), &mut pending_stream_logprobs),
+                }
+            }
+            GenerationEvent::Reasoning(s) => {
+                first_visible.get_or_insert_with(Instant::now);
+                deliver(ParsedEvent::Reasoning(s), &mut pending_stream_logprobs)
+            }
+            GenerationEvent::ToolCall(call) => {
+                first_visible.get_or_insert_with(Instant::now);
+                deliver(ParsedEvent::ToolCall(call), &mut pending_stream_logprobs)
+            }
         }
     };
     let mut spec_stats = None;
@@ -733,25 +1845,73 @@ fn generate_reply(
         Backend::Cached(session) => session.stream(
             ids,
             &q.policy,
-            Completion::generation_options(&mut q.bias, q.constraint.as_ref()),
-            &mut emit,
+            Completion::generation_options(&mut q.advanced, q.logprobs, q.constraint.as_ref()),
+            &mut emit_event,
         ),
-        Backend::Ngram(model, k) => generate_ngram_stream(model, tok, ids, &q.policy, k, &mut emit)
+        Backend::Multimodal(model) => stream_multimodal(
+            model,
+            tok,
+            ids,
+            &q.visual_embeddings,
+            &q.policy,
+            Completion::generation_options(&mut q.advanced, q.logprobs, q.constraint.as_ref()),
+            &mut emit_event,
+        ),
+        Backend::Ngram(model, k) => {
+            generate_ngram_stream(model, tok, ids, &q.policy, k, |delta| {
+                emit_event(GenerationEvent::Content(delta))
+            })
             .map(|(generation, stats)| {
                 spec_stats = Some(stats);
                 generation
-            }),
+            })
+        }
+        Backend::Hybrid(model) => model.generate_stream(
+            tok,
+            ids,
+            &q.policy,
+            Completion::generation_options(&mut q.advanced, q.logprobs, q.constraint.as_ref()),
+            &mut emit_event,
+        ),
+        Backend::Qwen4(model, spec_method) => {
+            stream_qwen4(model, tok, ids, &q.policy, spec_method, &mut emit_event).map(
+                |(generation, stats)| {
+                    spec_stats = stats;
+                    generation
+                },
+            )
+        }
     };
     if generated
         .as_ref()
         .is_ok_and(|g| g.reason != StopReason::Cancelled)
-        && !ticket.timed_out()
-        && !parser.as_mut().is_none_or(|p| p.finish(&mut deliver))
+        && !timed_out()
     {
-        return Err(io::Error::new(
-            io::ErrorKind::BrokenPipe,
-            "client disconnected",
-        ));
+        if is_tool_constraint && !tool_json_buf.is_empty() {
+            let ok = if let Some(call) = parse_tool_payload(&tool_json_buf, &mut constrained_tool_id)
+            {
+                deliver(ParsedEvent::ToolCall(call), &mut pending_stream_logprobs)
+            } else {
+                deliver(
+                    ParsedEvent::Content(&tool_json_buf),
+                    &mut pending_stream_logprobs,
+                )
+            };
+            if !ok {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "client disconnected",
+                ));
+            }
+        } else if !parser
+            .as_mut()
+            .is_none_or(|p| p.finish(|ev| deliver(ev, &mut pending_stream_logprobs)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "client disconnected",
+            ));
+        }
     }
     let end = Instant::now();
     let generated = match generated {
@@ -759,10 +1919,23 @@ fn generate_reply(
         Err(e) => {
             eprintln!("inference: {e}");
             if q.stream {
+                if is_anthropic {
+                    let frame = format!(
+                        "event: error\ndata: {}\n\n",
+                        http::error_body("inference failed", "server_error")
+                    );
+                    http::raw_sse_frame(conn, &frame)?;
+                    return http::finish_sse(conn);
+                }
                 http::event(conn, &http::error_body("inference failed", "server_error"))?;
                 return http::done(conn);
             }
-            return http::error(conn, "500 Internal Server Error", "inference failed");
+            return http::error_with_headers(
+                conn,
+                "500 Internal Server Error",
+                "inference failed",
+                &q.cors_headers,
+            );
         }
     };
     let count =
@@ -770,7 +1943,7 @@ fn generate_reply(
     let first = if q.constraint.is_some() || spec_stats.is_some() {
         first_visible
     } else {
-        tok.first.get()
+        tok_first.and_then(Cell::get).or(first_visible)
     }
     .unwrap_or(end);
     let ttft = (first - received).as_secs_f64();
@@ -782,25 +1955,77 @@ fn generate_reply(
             m.record(n, cached, (first - start).as_secs_f64());
         }
     }
-    if ticket.timed_out() {
+    if timed_out() {
         if q.stream {
+            if is_anthropic {
+                let frame = format!(
+                    "event: error\ndata: {}\n\n",
+                    http::error_body("inference deadline expired", "timeout")
+                );
+                http::raw_sse_frame(conn, &frame)?;
+                return http::finish_sse(conn);
+            }
             http::event(
                 conn,
                 &http::error_body("inference deadline expired", "timeout"),
             )?;
             return http::done(conn);
         }
-        return http::error(conn, "408 Request Timeout", "inference deadline expired");
+        return http::error_with_headers(
+            conn,
+            "408 Request Timeout",
+            "inference deadline expired",
+            &q.cors_headers,
+        );
     }
-    let finish = match generated.reason {
+    let finish_raw = match generated.reason {
         StopReason::Cancelled => {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "client disconnected",
             ))
         }
-        _ if output.num_calls > 0 => "\"tool_calls\"",
-        StopReason::MaxTokens => "\"length\"",
+        _ if output.num_calls > 0 => "tool_calls",
+        StopReason::MaxTokens => "length",
+        _ => "stop",
+    };
+
+    if is_anthropic {
+        if let Some(mut translator) = anth_sse {
+            let final_events = translator.push(OpenAiStreamDelta::Finish {
+                finish_reason: finish_raw.to_owned(),
+                stop_sequence: None,
+                output_tokens: count as u32,
+            });
+            for ev in final_events {
+                http::raw_sse_frame(conn, &ev.to_wire_frame())?;
+            }
+            return http::finish_sse(conn);
+        }
+        let oa_resp = OpenAiChatResponse {
+            id: message_id,
+            model: name.to_owned(),
+            content: if output.content.is_empty() && !output.structured_calls.is_empty() {
+                None
+            } else {
+                Some(output.content)
+            },
+            reasoning_content: (!output.reasoning.is_empty()).then_some(output.reasoning),
+            tool_calls: output.structured_calls,
+            finish_reason: finish_raw.to_owned(),
+            stop_sequence: None,
+            usage: OpenAiUsage {
+                prompt_tokens: n as u32,
+                completion_tokens: count as u32,
+            },
+        };
+        let anth_resp = openai_to_anthropic_response(&oa_resp);
+        return http::json(conn, "200 OK", &anth_resp.to_json_string(), &q.cors_headers);
+    }
+
+    let finish = match finish_raw {
+        "tool_calls" => "\"tool_calls\"",
+        "length" => "\"length\"",
         _ => "\"stop\"",
     };
     let rate = |tokens: usize, secs: f64| if secs > 0. { tokens as f64 / secs } else { 0. };
@@ -812,29 +2037,74 @@ fn generate_reply(
     } else {
         String::new()
     };
-    let extra = format!(
-        r#","usage":{{"prompt_tokens":{n},"prompt_tokens_details":{{"cached_tokens":{cached}}},"completion_tokens":{count},"total_tokens":{}}},"timings":{{"ttft_ms":{},"prefill_tok_s":{},"decode_tok_s":{},"prefix_cached_tokens":{cached}{spec}}}"#,
-        n + count,
+    let usage_json = format!(
+        r#","usage":{{"prompt_tokens":{n},"prompt_tokens_details":{{"cached_tokens":{cached}}},"completion_tokens":{count},"total_tokens":{}}}"#,
+        n + count
+    );
+    let timings_json = format!(
+        r#","timings":{{"ttft_ms":{},"prefill_tok_s":{},"decode_tok_s":{},"prefix_cached_tokens":{cached}{spec}}}"#,
         ttft * 1000.,
         rate(generated.prefilled, (first - start).as_secs_f64()),
         rate(count.saturating_sub(1), (end - first).as_secs_f64())
     );
     if q.stream {
-        let choice = if q.chat {
-            r#""delta":{}"#
+        let mut choice = if q.chat {
+            r#""delta":{}"#.to_owned()
         } else {
-            r#""text":"""#
+            r#""text":"""#.to_owned()
         };
-        http::event(conn, &response.frame(choice, finish, &extra))?;
+        if want_logprobs && q.chat && !pending_stream_logprobs.is_empty() {
+            choice.push_str(&format!(
+                r#","logprobs":{{"content":[{}]}}"#,
+                pending_stream_logprobs.join(",")
+            ));
+        }
+        match q.stream_options {
+            None => {
+                let extra = format!("{usage_json}{timings_json}");
+                http::event(conn, &response.frame(&choice, finish, &extra))?;
+            }
+            Some(StreamOptions {
+                include_usage: false,
+            }) => {
+                http::event(conn, &response.frame(&choice, finish, &timings_json))?;
+            }
+            Some(StreamOptions {
+                include_usage: true,
+            }) => {
+                http::event(conn, &response.frame(&choice, finish, &timings_json))?;
+                let usage_chunk = format!(
+                    r#"{{{},"choices":[]{usage_json}}}"#,
+                    response.metadata
+                );
+                http::event(conn, &usage_chunk)?;
+            }
+        }
         http::done(conn)
     } else {
         let text = quote(&text);
-        let choice = if q.chat {
+        let mut choice = if q.chat {
             output.message()
         } else {
             format!(r#""text":{text}"#)
         };
-        http::json(conn, "200 OK", &response.frame(&choice, finish, &extra), "")
+        if want_logprobs {
+            if q.chat {
+                choice.push_str(&format!(
+                    r#","logprobs":{{"content":[{}]}}"#,
+                    chat_logprobs.join(",")
+                ));
+            } else {
+                choice.push_str(&format_text_logprobs(&text_logprobs, tok, top_logprobs_k));
+            }
+        }
+        let extra = format!("{usage_json}{timings_json}");
+        http::json(
+            conn,
+            "200 OK",
+            &response.frame(&choice, finish, &extra),
+            &q.cors_headers,
+        )
     }
 }
 
@@ -863,7 +2133,11 @@ mod tests {
                 format!(r#"{{"prompt":"x","logit_bias":{{"2":50}},"response_format":{format}}}"#);
             let mut q = Completion::parse(&request, false, ModelType::Qwen3).unwrap();
             assert!(!q.use_speculative(true));
-            let options = Completion::generation_options(&mut q.bias, q.constraint.as_ref());
+            let options = Completion::generation_options(
+                &mut q.advanced,
+                q.logprobs,
+                q.constraint.as_ref(),
+            );
             let mut decoder =
                 GenerationDecoder::new(&Pieces, 4, &[3], &[0], &q.policy, options).unwrap();
             let mut text = String::new();

@@ -1,6 +1,8 @@
 //! Core shared types, SM70 hardware constants, control-code bitfields,
 //! kernel manifests, and quantization/layout descriptors for VoltaSASS.
 
+pub mod sha256;
+
 pub const VS_ABI_VERSION: u32 = 1;
 
 /// Tesla V100 PCIe 32GB (SM70) reference hardware constants (Spec §2.1).

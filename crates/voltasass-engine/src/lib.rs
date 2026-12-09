@@ -10,6 +10,7 @@ mod gguf_loader;
 pub mod generate;
 pub use generate::{GenerateParams, Generation, Session, StopReason};
 pub mod fixture;
+pub mod kv_policy;
 pub mod layer;
 pub mod model;
 pub mod mtp;
@@ -27,7 +28,7 @@ pub use layer::verify_batch::VerifyBatchOutput;
 pub use layer::*;
 pub use model::{
     greedy_next_token, load_model_from_safetensors, load_model_with_options,
-    load_model_with_rotary_dim, QwenConfig, QwenModel,
+    load_model_with_rotary_dim, MultimodalGeneration, QwenConfig, QwenModel,
 };
 pub use speculative::{
     generate_speculative, generate_speculative_with_controller, ngram_propose,
@@ -38,3 +39,6 @@ pub mod qwen4_loader;
 pub mod serving;
 pub mod structured;
 pub mod arch_ext;
+pub mod vlm;
+pub mod gdn_chunked;
+pub mod context_shift;

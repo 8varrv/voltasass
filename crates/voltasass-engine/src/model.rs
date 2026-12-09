@@ -14,7 +14,7 @@ type LoadResult<T> = Result<T, Box<dyn Error>>;
 mod vpack_impl;
 pub mod vpack_cache {
     pub(crate) use super::vpack_impl::sha256_hex;
-    pub use super::vpack_impl::{load, load_tokenizer};
+    pub use super::vpack_impl::{load, load_config, load_tokenizer};
     use super::*;
 
     pub fn save(
@@ -814,6 +814,16 @@ fn assemble(
         logits,
     })
 }
+/// Output and timing metrics from `QwenModel::generate_multimodal`.
+#[derive(Debug, Clone)]
+pub struct MultimodalGeneration {
+    pub tokens: Vec<usize>,
+    pub visual_tokens: usize,
+    pub prompt_tokens: usize,
+    pub ttft: std::time::Duration,
+    pub decode: std::time::Duration,
+}
+
 impl QwenModel {
     fn invalidate_projection_graphs(&mut self) -> Result<(), RuntimeError> {
         self.e.stream().synchronize()?;
@@ -1364,6 +1374,161 @@ impl QwenModel {
         let mut out = vec![0.; self.c.vocab_size];
         self.logits.copy_to(&mut out)?;
         Ok(out)
+    }
+    fn forward_embedding_hidden(&mut self, emb: &[f32], pos: usize) -> Result<(), RuntimeError> {
+        if emb.len() != self.c.layer.hidden_size {
+            return Err(RuntimeError::InvalidArg("embedding length mismatch"));
+        }
+        self.restore_hidden(emb)?;
+        for l in &mut self.layers {
+            run_resident(&self.e, l, &self.hidden, pos, None)?;
+        }
+        Ok(())
+    }
+    fn prefill_visual_hidden(
+        &mut self,
+        token_ids: &[usize],
+        visual_embeddings: &[f32],
+        special: crate::vlm::VisionSpecialTokens,
+    ) -> Result<usize, RuntimeError> {
+        if token_ids.is_empty() || token_ids.len() > self.c.max_seq_len {
+            return Err(RuntimeError::InvalidArg("empty or oversized multimodal prompt"));
+        }
+        let h = self.c.layer.hidden_size;
+        let mut safe_tokens = Vec::with_capacity(token_ids.len());
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let mut vis_count = 0usize;
+        let mut i = 0usize;
+        while i < token_ids.len() {
+            if token_ids[i] == special.image_pad_id {
+                let start = i;
+                while i < token_ids.len() && token_ids[i] == special.image_pad_id {
+                    safe_tokens.push(0u32);
+                    vis_count += 1;
+                    i += 1;
+                }
+                spans.push((start, i - start));
+            } else {
+                let tid = token_ids[i];
+                if tid >= self.c.vocab_size {
+                    return Err(RuntimeError::InvalidArg("multimodal text token outside vocabulary"));
+                }
+                safe_tokens.push(tid as u32);
+                i += 1;
+            }
+        }
+        if visual_embeddings.len() != vis_count * h {
+            return Err(RuntimeError::InvalidArg(
+                "visual_embeddings length does not match <|image_pad|> count * hidden_size",
+            ));
+        }
+        if !visual_embeddings.iter().all(|v| v.is_finite()) {
+            return Err(RuntimeError::InvalidArg("non-finite visual embedding"));
+        }
+        if vis_count == 0 {
+            self.prefill_hidden(&safe_tokens)?;
+            return Ok(0);
+        }
+        if token_ids.len() == 1
+            || self.c.layer.head_dim == 256
+            || self.c.sliding_window.is_some_and(|w| token_ids.len() > w)
+        {
+            let mut vis_cursor = 0usize;
+            for (pos, &tid) in token_ids.iter().enumerate() {
+                if tid == special.image_pad_id {
+                    let start = vis_cursor * h;
+                    self.forward_embedding_hidden(&visual_embeddings[start..start + h], pos)?;
+                    vis_cursor += 1;
+                } else {
+                    self.forward_hidden(tid, pos)?;
+                }
+            }
+            return Ok(vis_count);
+        }
+        crate::layer::prefill::run_with_visual(
+            &self.e,
+            &mut self.layers,
+            &safe_tokens,
+            &self.embeddings,
+            Some((visual_embeddings, &spans)),
+            &self.hidden,
+            None,
+            self.refine_prefill,
+        )?;
+        Ok(vis_count)
+    }
+    /// Prefill a multimodal prompt by splicing `visual_embeddings` (`[N_vis, hidden_size]`)
+    /// into every `<|image_pad|>` position and return the GPU-selected next token ID.
+    pub fn prefill_with_visual_embeddings(
+        &mut self,
+        token_ids: &[usize],
+        visual_embeddings: &[f32],
+        special: crate::vlm::VisionSpecialTokens,
+    ) -> Result<usize, RuntimeError> {
+        self.prefill_visual_hidden(token_ids, visual_embeddings, special)?;
+        self.select_greedy()
+    }
+    /// Prefill a multimodal prompt with visual embedding splicing and return full vocabulary logits.
+    pub fn prefill_with_visual_embeddings_logits(
+        &mut self,
+        token_ids: &[usize],
+        visual_embeddings: &[f32],
+        special: crate::vlm::VisionSpecialTokens,
+    ) -> Result<Vec<f32>, RuntimeError> {
+        self.prefill_visual_hidden(token_ids, visual_embeddings, special)?;
+        self.current_logits()
+    }
+    /// End-to-end multimodal prefill (splicing `visual_embeddings` at `<|image_pad|>` positions)
+    /// followed by autoregressive text decoding across all layers.
+    pub fn generate_multimodal(
+        &mut self,
+        prompt_tokens: &[usize],
+        visual_embeddings: &[f32],
+        special: crate::vlm::VisionSpecialTokens,
+        max_tokens: usize,
+        mut sampler: crate::sampling::Sampler,
+    ) -> LoadResult<MultimodalGeneration> {
+        sampler.validate()?;
+        if prompt_tokens.is_empty()
+            || max_tokens == 0
+            || prompt_tokens
+                .len()
+                .checked_add(max_tokens - 1)
+                .is_none_or(|n| n > self.c.max_seq_len)
+        {
+            return Err("empty prompt, zero token limit, or insufficient KV capacity".into());
+        }
+        let prefill_start = std::time::Instant::now();
+        let visual_tokens =
+            self.prefill_visual_hidden(prompt_tokens, visual_embeddings, special)?;
+        let first = if sampler.temperature == 0. {
+            self.select_greedy()?
+        } else {
+            let logits = self.current_logits()?;
+            sampler.sample(&logits)?
+        };
+        let ttft = prefill_start.elapsed();
+        let mut tokens = Vec::with_capacity(max_tokens);
+        tokens.push(first);
+        let decode_start = std::time::Instant::now();
+        for step in 1..max_tokens {
+            let pos = prompt_tokens.len() + step - 1;
+            let prev = *tokens.last().unwrap();
+            let next = if sampler.temperature == 0. {
+                self.forward_greedy(prev, pos)?
+            } else {
+                sampler.sample(&self.forward_token(prev, pos)?)?
+            };
+            tokens.push(next);
+        }
+        let decode = decode_start.elapsed();
+        Ok(MultimodalGeneration {
+            tokens,
+            visual_tokens,
+            prompt_tokens: prompt_tokens.len(),
+            ttft,
+            decode,
+        })
     }
     /// Token-at-a-time baseline with identical last-position-only projection.
     pub fn prefill_serial(&mut self, tokens: &[u32]) -> Result<u32, RuntimeError> {

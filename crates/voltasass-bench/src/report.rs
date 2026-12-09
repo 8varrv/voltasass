@@ -5,7 +5,7 @@ use crate::{
 use std::{fmt::Write as _, process::Command};
 use voltasass_runtime::DeviceInfo;
 
-use crate::sha256;
+use voltasass_core::sha256;
 
 #[derive(Debug)]
 pub struct Measurement {

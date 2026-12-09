@@ -2,6 +2,5 @@
 pub mod driver;
 pub mod ffi;
 pub mod registry;
-mod sha256;
 pub use driver::*;
 pub use registry::*;

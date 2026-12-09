@@ -117,3 +117,24 @@ cargo test --release --workspace
 | On-the-fly RMSNorm inside GEMV | Register count rose from 94 to 112, and CTAs repeated normalization work. Saving a launch tied the control on 0.6B QKV and added 3.072–24.576 µs on the other six projections. |
 | Mirage-style persistent megakernel for the FFN | Combining phases required 124 registers/thread, limited residency to four CTAs/SM and introduced software grid barriers. The production four-kernel CUDA Graph won at all three scales. |
 | Stream-K / striped partitioning on wave-quantized shapes | With byte-identical 384-instruction hot loops, production `K32 N16/W4` beat both `P=320` and `P=400` striped grids on all four shapes (+0.070 to +0.434 ms/tok). |
+
+### MTP break-even analysis and Go/No-Go decision on SM70 (Tesla V100)
+
+Speculative decoding with native Multi-Token Prediction (MTP) is governed by two break-even conditions against single-token decode latency `T_base`:
+
+- **Total-step condition:** `E[tokens] > (T_draft(k) + T_verify(1+k)) / T_base`
+- **Marginal increment condition:** `alpha^k > (ΔT_draft + ΔT_verify) / T_base`
+
+On a **Tesla V100-PCIE-32GB** running `Qwen4-35B-A3B-IQ4_XS.gguf` (100% greedy parity), extreme SM70 optimization reduced the 30-layer GDN state backup from `62.81 MiB → 2.88 MiB` (cutting workspace VRAM from `79.1 → 23.8 MiB`, `-70%`), fused 4-stream `eh_proj` into a single `multivec` launch, and captured post-processing into persistent `settle_graphs`. Even after these reductions, verification latency hits a floor at `T_verify(M=2) = 10.51 ms` (`1.55×`) against `T_base = 6.76 ms/tok` (`147.86 tok/s`).
+
+Two hardware and architectural factors set this physical floor on SM70, placing the break-even acceptance rate at **~66–74%**:
+
+- **256-expert Top-8 MoE expansion:** Moving from `M=1` to `M=2` can double the number of active experts (up to `2×`), preventing weight reuse across tokens in the verify batch.
+- **Per-draft LM head bandwidth:** Every MTP draft step must read `output.weight` (`248,320 × 2,048` ≈ `254 MiB` ≈ `0.34 ms` on V100 HBM2).
+
+| Mode | Combined (3 prompts) | Speedup | France | GPU | YAML | Go / No-Go decision |
+|---|---:|---:|---:|---:|---:|---|
+| Baseline (`none`) | **147.86 tok/s** | **1.000×** | 147.89 | 148.20 | 147.48 | Recommended default for general chat (`none` 1-shot Graph) |
+| Fixed `MTP k=1` | **142.26 tok/s** | **0.962×** | 139.72 | 129.28 | 161.39 | **No-Go** as an always-on default |
+| Fixed `MTP k=2` | **127.42 tok/s** | **0.862×** | 132.39 | 107.27 | 149.96 | **No-Go** |
+| `Adaptive k∈{0,1,2}` (`generate_with_adaptive_mtp`) | **150.88 tok/s** | **1.020×** | 145.32 (-1.7%) | 145.24 (-2.0%) | **163.49 (+10.9%)** | **Conditional Go** as opt-in for structured output & code completion |

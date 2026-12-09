@@ -14,7 +14,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
 
-use voltasass_pack::sha256::Sha256;
+use voltasass_core::sha256::{sha256_parts, Sha256};
 
 // ============================================================================
 // 1. RadixPrefixCache (RadixAttention-style paged KV prefix cache)
@@ -1820,28 +1820,7 @@ impl KvSessionSnapshot {
 }
 
 fn sha256_bytes(parts: &[&[u8]]) -> [u8; SHA256_DIGEST_LEN] {
-    let mut hasher = Sha256::default();
-    for part in parts {
-        hasher.update(part);
-    }
-    let hex = hasher.finish_hex();
-    let mut out = [0u8; SHA256_DIGEST_LEN];
-    let bytes = hex.as_bytes();
-    for i in 0..SHA256_DIGEST_LEN {
-        let hi = hex_nibble(bytes[i * 2]);
-        let lo = hex_nibble(bytes[i * 2 + 1]);
-        out[i] = (hi << 4) | lo;
-    }
-    out
-}
-
-fn hex_nibble(b: u8) -> u8 {
-    match b {
-        b'0'..=b'9' => b - b'0',
-        b'a'..=b'f' => b - b'a' + 10,
-        b'A'..=b'F' => b - b'A' + 10,
-        _ => 0,
-    }
+    sha256_parts(parts)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {

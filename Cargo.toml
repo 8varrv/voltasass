@@ -6,7 +6,6 @@ members = [
     "crates/voltasass-pack",
     "crates/voltasass-verify",
     "crates/voltasass-runtime",
-    "crates/voltasass-poc",
     "crates/voltasass-kernels-gemm",
     "crates/voltasass-kernels-ops",
     "crates/voltasass-bench",

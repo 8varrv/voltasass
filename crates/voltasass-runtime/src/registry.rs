@@ -1,5 +1,5 @@
 //! Context-local caches. Populate at plan creation; `get` performs no driver work.
-pub use crate::sha256::cubin_sha256;
+pub use voltasass_core::sha256::sha256 as cubin_sha256;
 use crate::{CudaContext, CudaFunction, CudaGraphExec, CudaModule, CudaStream, RuntimeError};
 use std::collections::{hash_map::Entry, HashMap};
 

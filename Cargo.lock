@@ -90,17 +90,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "voltasass-poc"
-version = "0.1.0"
-dependencies = [
- "voltasass-core",
- "voltasass-pack",
- "voltasass-runtime",
- "voltasass-toolchain",
- "voltasass-verify",
-]
-
-[[package]]
 name = "voltasass-runtime"
 version = "0.1.0"
 dependencies = [

@@ -78,6 +78,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut save = false;
     let mut gguf = None;
     let mut options = DecodeOptions::default();
+    let mut kv_selection = kv_policy::KvFormatSelection::Fixed(options.kv_format);
     let (mut save_cache, mut load_cache) = (None, None);
     let mut sampler = sampling::Sampler::default();
     let (mut model_dir, mut prompt, mut count) =
@@ -89,11 +90,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut ngram_min = 2usize;
     let mut ngram_max = 5usize;
     let (mut draft_model_dir, mut draft_vpack_dir) = (None, None);
+    let (mut mmproj_path, mut image_path) = (None, None);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--gguf"=>gguf=Some(std::path::PathBuf::from(args.next().ok_or("missing GGUF path")?)),
             "--model"=>model_dir=Some(std::path::PathBuf::from(args.next().ok_or("missing model directory")?)),
+            "--mmproj"=>mmproj_path=Some(std::path::PathBuf::from(args.next().ok_or("missing mmproj GGUF path")?)),
+            "--image"=>image_path=Some(std::path::PathBuf::from(args.next().ok_or("missing image path")?)),
             "--prompt"=>prompt=args.next().ok_or("missing prompt")?,
             "--max-tokens"=>count=args.next().ok_or("missing token count")?.parse()?,
             "--graph"=>options.graph=true,
@@ -103,7 +107,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--seed"=>sampler.seed=args.next().ok_or("missing seed")?.parse()?,
             "--save-vpack"=>save_cache=Some(std::path::PathBuf::from(args.next().ok_or("missing cache directory")?)),
             "--load-vpack"=>load_cache=Some(std::path::PathBuf::from(args.next().ok_or("missing cache directory")?)),
-            "--kv-format"=>options.kv_format=match args.next().as_deref(){Some("fp32")=>KvFormat::Fp32,Some("fp16")=>KvFormat::Fp16,Some("int8")=>KvFormat::Int8,_=>return Err("expected --kv-format fp32|fp16|int8".into())},
+            "--kv-format" => {
+                let val = args.next().ok_or("missing kv format")?;
+                kv_selection = kv_policy::KvFormatSelection::parse(&val)
+                    .ok_or("expected --kv-format auto|fp32|fp16|int8|q4")?;
+                if let kv_policy::KvFormatSelection::Fixed(fmt) = kv_selection {
+                    options.kv_format = fmt;
+                }
+            }
             "--print-token-ids"=>print_ids=true,
             "--spec-adaptive"=>adaptive=true,
             "--spec-type"=>spec_type=args.next().ok_or("missing spec type")?,
@@ -119,8 +130,20 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
             }
             "--write-results" => save = true,
-            _ => return Err("usage: voltasass-engine (--gguf FILE [--save-vpack DIR | --load-vpack DIR] | --model DIR [--save-vpack DIR] | --load-vpack DIR) [--prompt TEXT] [--max-tokens N] [--kv-format fp32|fp16|int8] [--graph] [--temperature T] [--top-k K] [--top-p P] [--seed U64] [--spec-type none|ngram|draft|mtp|suffix|lookahead] [--spec-draft-tokens K] [--spec-adaptive] [--print-token-ids] [--ngram-min N] [--ngram-max N] [--draft-model DIR | --draft-vpack DIR] | [--layers N] [--write-results]".into()),
+            _ => return Err("usage: voltasass-engine (--gguf FILE [--save-vpack DIR | --load-vpack DIR] | --model DIR [--save-vpack DIR] [--mmproj FILE --image FILE] | --load-vpack DIR [--mmproj FILE --image FILE]) [--prompt TEXT] [--max-tokens N] [--kv-format auto|fp32|fp16|int8|q4] [--graph] [--temperature T] [--top-k K] [--top-p P] [--seed U64] [--spec-type none|ngram|draft|mtp|suffix|lookahead] [--spec-draft-tokens K] [--spec-adaptive] [--print-token-ids] [--ngram-min N] [--ngram-max N] [--draft-model DIR | --draft-vpack DIR] | [--layers N] [--write-results]".into()),
         }
+    }
+    if image_path.is_some() && mmproj_path.is_none() {
+        return Err("--image requires --mmproj <path>".into());
+    }
+    if mmproj_path.is_some() && image_path.is_none() {
+        return Err("--mmproj requires --image <path>".into());
+    }
+    if gguf.is_some() && mmproj_path.is_some() {
+        return Err("--mmproj/--image requires --model DIR or --load-vpack DIR".into());
+    }
+    if mmproj_path.is_some() && model_dir.is_none() && load_cache.is_none() {
+        return Err("--mmproj/--image requires --model DIR or --load-vpack DIR".into());
     }
     let spec_draft_tokens = spec_draft_tokens_opt.unwrap_or(4);
     if adaptive && spec_type == "none" { spec_type = "ngram".into(); }
@@ -243,8 +266,55 @@ fn main() -> Result<(), Box<dyn Error>> {
         if count == 0 || ids.is_empty() {
             return Err("expected prompt and positive generation length".into());
         }
-        let capacity = ids.len().checked_add(count - 1).ok_or("context overflow")?;
         let ctx = driver.retain_primary(dev.ordinal)?;
+        let multimodal = if let (Some(mm_path), Some(img_path)) = (mmproj_path, image_path) {
+            if !matches!(spec_mode, CliSpecMode::Standard(SpeculativeMethod::None)) {
+                return Err("--mmproj/--image does not support speculative decoding flags".into());
+            }
+            let mmproj = vlm::MmprojGguf::open(&mm_path)?;
+            let vision = vlm::GpuVisionEncoder::from_mmproj_gguf(ctx.clone(), &mmproj)?;
+            let encoded = vision.encode_image_file(&img_path)?;
+            let special = vlm::VisionSpecialTokens::qwen_vl_default();
+            let mm_ids = vlm::build_multimodal_prompt_tokens(&ids, encoded.num_tokens, special)?;
+            Some((encoded, special, mm_ids))
+        } else {
+            None
+        };
+        let prompt_len = multimodal
+            .as_ref()
+            .map_or(ids.len(), |(_, _, mm_ids)| mm_ids.len());
+        let mut capacity = prompt_len.checked_add(count - 1).ok_or("context overflow")?;
+        if kv_selection == kv_policy::KvFormatSelection::Auto {
+            let probe_cfg = if load_cache.is_some() {
+                vpack_cache::load_config(&dir, capacity)?
+            } else {
+                QwenConfig::from_json_with_rotary_dim(dir.join("config.json"), capacity)?.0
+            };
+            let free_vram = kv_policy::query_free_vram_bytes(&ctx)?;
+            let weight_bytes = kv_policy::estimate_dense_model_weight_bytes(&probe_cfg);
+            let avail_after_weights = free_vram.saturating_sub(weight_bytes);
+            let decision = kv_policy::select_kv_format_for_budget(
+                kv_policy::KvGeometry::from_qwen_config(&probe_cfg),
+                capacity,
+                1,
+                avail_after_weights,
+                kv_policy::DEFAULT_HEADROOM_BYTES,
+                false,
+            );
+            options.kv_format = decision.effective_format;
+            if decision.effective_context_len < capacity {
+                if decision.effective_context_len < prompt_len {
+                    return Err(format!(
+                        "insufficient VRAM for prompt ({prompt_len} tokens) even after KV policy clamp ({})",
+                        decision.format_summary()
+                    )
+                    .into());
+                }
+                capacity = decision.effective_context_len;
+                count = (capacity - prompt_len) + 1;
+            }
+            eprintln!("[kv-policy] {}", decision.format_summary());
+        }
         let start = std::time::Instant::now();
         let mut model = if load_cache.is_some() {
             vpack_cache::load(&dir, capacity, ctx.clone(), options)?
@@ -252,6 +322,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             let (cfg, rotary) = QwenConfig::from_json_with_rotary_dim(dir.join("config.json"), capacity)?;
             load_model_with_rotary_dim(&dir, cfg, ctx.clone(), options, rotary)?
         };
+        if kv_selection == kv_policy::KvFormatSelection::Auto {
+            if let Ok(post_free) = kv_policy::query_free_vram_bytes(&ctx) {
+                eprintln!(
+                    "[kv-policy] post-load free_vram_mib={:.1}",
+                    post_free as f64 / (1024.0 * 1024.0)
+                );
+            }
+        }
         let load_ms = start.elapsed().as_secs_f64() * 1000.;
         if let Some(path) = save_cache {
             vpack_cache::save(
@@ -261,6 +339,50 @@ fn main() -> Result<(), Box<dyn Error>> {
                 QwenModel::position_limit(dir.join("config.json"))?,
             )?;
         }
+        let kv = match options.kv_format {
+            KvFormat::Fp32 => "fp32",
+            KvFormat::Fp16 => "fp16",
+            KvFormat::Int8 => "int8",
+            KvFormat::Q4 => "q4",
+        };
+        if let Some((encoded, special, mm_ids)) = multimodal {
+            if model.config().layer.hidden_size != encoded.llm_hidden {
+                return Err(format!(
+                    "mmproj projection_dim ({}) does not match model hidden_size ({})",
+                    encoded.llm_hidden,
+                    model.config().layer.hidden_size
+                )
+                .into());
+            }
+            let mm_res = model.generate_multimodal(
+                &mm_ids,
+                &encoded.embeddings,
+                special,
+                count,
+                sampler,
+            )?;
+            if print_ids {
+                println!("ids={:?}", mm_res.tokens);
+            }
+            println!("{prompt}{}", tok.decode(&mm_res.tokens)?);
+            let ttft = mm_res.ttft.as_secs_f64();
+            let decode = if count == 1 {
+                "null".to_owned()
+            } else {
+                format!("{:.3}", (count - 1) as f64 / mm_res.decode.as_secs_f64())
+            };
+            println!(
+                r#"{{"gate":"VLM","prompt_tokens":{},"visual_tokens":{},"generated_tokens":{count},"vision_ms":{:.3},"ttft_ms":{:.3},"prefill_tok_s":{:.3},"decode_tok_s":{decode},"vram_bytes":{},"kv_format":"{kv}","graph_enabled":{},"load_ms":{load_ms:.3}}}"#,
+                mm_res.prompt_tokens,
+                mm_res.visual_tokens,
+                encoded.elapsed_ms,
+                ttft * 1000.,
+                mm_res.prompt_tokens as f64 / ttft,
+                model.resident_bytes(),
+                options.graph
+            );
+            return Ok(());
+        }
         let mut draft_model = if let Some(d_vpack) = draft_vpack_dir {
             Some(vpack_cache::load(&d_vpack, capacity, ctx.clone(), options)?)
         } else if let Some(d_dir) = draft_model_dir {
@@ -268,11 +390,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             Some(load_model_with_rotary_dim(&d_dir, cfg, ctx.clone(), options, rotary)?)
         } else {
             None
-        };
-        let kv = match options.kv_format {
-            KvFormat::Fp32 => "fp32",
-            KvFormat::Fp16 => "fp16",
-            KvFormat::Int8 => "int8",
         };
         let spec_res = match spec_mode {
             CliSpecMode::Standard(SpeculativeMethod::None) => None,

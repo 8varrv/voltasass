@@ -1,5 +1,11 @@
-//! OpenAI-compatible HTTP/1.1 inference server for VoltaSASS.
+//! OpenAI-compatible and Anthropic-compatible HTTP/1.1 inference server for VoltaSASS.
+use crate::chat::ChatTemplate;
 use crate::json::quote;
+use crate::prod_middleware::{
+    anthropic_to_openai_request, parse_anthropic_request, AuthConfig, AuthDecision, CorsConfig,
+    ShutdownController,
+};
+use crate::openai::VisionRuntime;
 use crate::{http, openai, scheduler};
 use openai::{Completion, Job, MeteredTokenizer};
 use std::{
@@ -15,20 +21,33 @@ use std::{
     time::{Duration, Instant},
 };
 use voltasass_engine::{
-    load_model_with_options, model::ModelType, tokenizer::Tokenizer, vpack_cache, DecodeOptions,
-    KvFormat, QwenConfig,
+    hybrid::{gguf_architecture, load_gguf_tokenizer, HybridModel},
+    kv_policy::{
+        estimate_dense_model_weight_bytes, query_free_vram_bytes, select_kv_format_for_budget,
+        KvFormatSelection, KvGeometry, DEFAULT_HEADROOM_BYTES,
+    },
+    load_model_with_options,
+    model::ModelType,
+    qwen4::Qwen4Model,
+    tokenizer::Tokenizer,
+    vpack_cache, DecodeOptions, KvFormat, QwenConfig, SpeculativeMethod,
 };
 use voltasass_runtime::CudaDriver;
 
-struct Routes {
-    health: String,
-    models: String,
-    kind: ModelType,
-    queue: SyncSender<Job>,
-    metrics: Arc<Mutex<scheduler::Metrics>>,
+pub struct Routes {
+    pub health: String,
+    pub models: String,
+    pub kind: ModelType,
+    pub queue: SyncSender<Job>,
+    pub metrics: Arc<Mutex<scheduler::Metrics>>,
+    pub auth: AuthConfig,
+    pub cors: CorsConfig,
+    pub shutdown: ShutdownController,
+    pub chat_template: Option<ChatTemplate>,
+    pub vision: Option<Arc<VisionRuntime>>,
 }
 impl Routes {
-    fn serve(&self, socket: TcpStream) -> io::Result<()> {
+    pub fn serve(&self, socket: TcpStream) -> io::Result<()> {
         socket.set_read_timeout(Some(Duration::from_secs(15)))?;
         socket.set_write_timeout(Some(Duration::from_secs(15)))?;
         socket.set_nodelay(true)?;
@@ -64,7 +83,7 @@ impl Routes {
             conn.keep_alive = req.keep_alive;
             conn.http11 = req.http11;
             self.respond(&mut conn, req, received)?;
-            if !conn.keep_alive {
+            if !conn.keep_alive || self.shutdown.is_draining() {
                 return conn.socket.shutdown(std::net::Shutdown::Write);
             }
         }
@@ -75,20 +94,59 @@ impl Routes {
         req: http::Request,
         received: Instant,
     ) -> io::Result<()> {
+        let origin = req.header("origin");
+        let cors_headers = self.cors.response_headers_block(origin);
+
+        let _in_flight = match self.shutdown.try_acquire() {
+            Ok(guard) => guard,
+            Err(rej) => {
+                return http::json(
+                    conn,
+                    "503 Service Unavailable",
+                    &rej.body,
+                    &format!("Retry-After: {}\r\n{cors_headers}", rej.retry_after_secs),
+                );
+            }
+        };
+
+        if req.method == "OPTIONS" {
+            let preflight = self.cors.handle_preflight(origin);
+            return http::write_preflight(conn, preflight.status_line, &preflight.headers);
+        }
+
+        let header_pairs = req.header_pairs();
+        if let AuthDecision::Unauthorized {
+            www_authenticate,
+            body,
+            ..
+        } = self.auth.check(&req.path, &header_pairs)
+        {
+            return http::json(
+                conn,
+                "401 Unauthorized",
+                &body,
+                &format!("WWW-Authenticate: {www_authenticate}\r\n{cors_headers}"),
+            );
+        }
+
         let method = match req.path.as_str() {
             "/metrics" | "/health" | "/v1/models" => "GET",
-            "/v1/completions" | "/v1/chat/completions" => "POST",
-            _ => return http::error(conn, "404 Not Found", "unknown endpoint"),
+            "/v1/completions" | "/v1/chat/completions" | "/v1/messages" => "POST",
+            _ => {
+                return http::error_with_headers(
+                    conn,
+                    "404 Not Found",
+                    "unknown endpoint",
+                    &cors_headers,
+                );
+            }
         };
-        if req.method == "OPTIONS" {
-            return http::json(conn, "200 OK", "{}", "");
-        }
         if req.method != method {
             return http::json(
                 conn,
                 "405 Method Not Allowed",
                 &http::error_body("method not allowed", "invalid_request_error"),
-                &format!("Allow: {method}, OPTIONS\r\n"),
+                &format!("Allow: {method}, OPTIONS\r\n{cors_headers}"),
             );
         }
         if req.path == "/metrics" {
@@ -106,7 +164,7 @@ impl Routes {
                 conn,
                 "200 OK",
                 &body,
-                "Vary: Accept, Content-Type\r\n",
+                &format!("Vary: Accept, Content-Type\r\n{cors_headers}"),
                 mime,
             );
         }
@@ -119,14 +177,48 @@ impl Routes {
                 } else {
                     &self.models
                 },
-                "",
+                &cors_headers,
             );
         }
-        let request =
-            match Completion::parse(&req.body, req.path == "/v1/chat/completions", self.kind) {
-                Ok(q) => q,
-                Err(e) => return http::error(conn, "400 Bad Request", e),
+        let mut request = if req.path == "/v1/messages" {
+            let anth_req = match parse_anthropic_request(&req.body) {
+                Ok(r) => r,
+                Err(e) => {
+                    return http::error_with_headers(
+                        conn,
+                        "400 Bad Request",
+                        &e.to_string(),
+                        &cors_headers,
+                    );
+                }
             };
+            let oa_req = anthropic_to_openai_request(&anth_req);
+            match Completion::from_anthropic_openai(
+                &oa_req,
+                self.kind,
+                self.chat_template.as_ref(),
+            ) {
+                Ok(q) => q,
+                Err(e) => {
+                    return http::error_with_headers(conn, "400 Bad Request", &e, &cors_headers);
+                }
+            }
+        } else {
+            match Completion::parse_with_context(
+                &req.body,
+                req.path == "/v1/chat/completions",
+                self.kind,
+                self.chat_template.as_ref(),
+                self.vision.as_deref(),
+            ) {
+                Ok(q) => q,
+                Err(e) => {
+                    return http::error_with_headers(conn, "400 Bad Request", &e, &cors_headers);
+                }
+            }
+        };
+        request.cors_headers = cors_headers.clone();
+
         let (done, result) = sync_channel(1);
         let socket = conn.socket.try_clone()?;
         let ticket = scheduler::Ticket::new(self.metrics.clone(), received, request.timeout_ms);
@@ -150,10 +242,11 @@ impl Routes {
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout)
                             if self.metrics.lock().unwrap().expire_queued(id, received) =>
                         {
-                            return http::error(
+                            return http::error_with_headers(
                                 conn,
                                 "408 Request Timeout",
                                 "inference deadline expired",
+                                &cors_headers,
                             );
                         }
                         Err(_) => {}
@@ -163,29 +256,103 @@ impl Routes {
                     .recv()
                     .map_err(|_| io::Error::other("inference worker stopped"))?
             }
-            Err(TrySendError::Full(mut j) | TrySendError::Disconnected(mut j)) => http::error(
-                &mut j.conn,
-                "503 Service Unavailable",
-                "inference queue unavailable",
-            ),
+            Err(TrySendError::Full(mut j) | TrySendError::Disconnected(mut j)) => {
+                http::error_with_headers(
+                    &mut j.conn,
+                    "503 Service Unavailable",
+                    "inference queue unavailable",
+                    &cors_headers,
+                )
+            }
         }
     }
 }
-const USAGE:&str="voltasass-server --model DIR [--load-vpack DIR] [--host 127.0.0.1] [--port 8080] [--kv-format fp16|int8|fp32] [--warm-snapshot FILE] [--graph] [--max-seq 4096] [--max-sessions 1] [--spec-type none|ngram] [--spec-draft-tokens 4]";
-pub fn run_server() -> Result<(), Box<dyn Error>> {
-    let mut args = std::env::args().skip(1);
-    let (mut dir, mut cache) = (None, None);
+const USAGE: &str = "voltasass-server (--model DIR | --gguf FILE) [--mmproj FILE] [--load-vpack DIR] [--save-vpack DIR] [--host 127.0.0.1] [--port 8080] [--api-key KEY] [--cors-origin ORIGIN] [--kv-format auto|fp16|int8|q4|fp32] [--warm-snapshot FILE] [--graph] [--max-seq N] [--max-sessions 1] [--spec-type none|ngram|mtp] [--spec-draft-tokens 4]";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpecType {
+    None,
+    Ngram,
+    Mtp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelSource {
+    DenseDir(PathBuf),
+    GgufFile(PathBuf),
+}
+
+#[derive(Clone, Debug)]
+pub struct ServerArgs {
+    pub source: ModelSource,
+    pub mmproj: Option<PathBuf>,
+    pub load_vpack: Option<PathBuf>,
+    pub save_vpack: Option<PathBuf>,
+    pub host: String,
+    pub port: u16,
+    pub api_key: Option<String>,
+    pub cors_origins: Vec<String>,
+    pub max_seq: Option<usize>,
+    pub max_sessions: usize,
+    pub warm_snapshot: Option<PathBuf>,
+    pub spec_type: SpecType,
+    pub draft_tokens: usize,
+    pub options: DecodeOptions,
+    pub kv_auto: bool,
+}
+
+impl ServerArgs {
+    /// Resolves the effective API key (`--api-key` takes precedence over
+    /// `VOLTASASS_API_KEY` environment variable) and builds `AuthConfig`.
+    pub fn build_auth_config(&self) -> AuthConfig {
+        let key = self
+            .api_key
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var("VOLTASASS_API_KEY")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            });
+        match key {
+            Some(k) => AuthConfig::with_key(k),
+            None => AuthConfig::disabled(),
+        }
+    }
+
+    /// Builds `CorsConfig` from `--cors-origin` flags (wildcard if empty or `*`).
+    pub fn build_cors_config(&self) -> CorsConfig {
+        if self.cors_origins.is_empty() || self.cors_origins.iter().any(|o| o == "*") {
+            CorsConfig::wildcard()
+        } else {
+            CorsConfig::allow_list(self.cors_origins.iter().cloned())
+        }
+    }
+}
+
+pub fn parse_args<I: IntoIterator<Item = String>>(
+    iter: I,
+) -> Result<Option<ServerArgs>, Box<dyn Error>> {
+    let mut args = iter.into_iter();
+    let mut dir = None;
+    let mut gguf = None;
+    let mut mmproj = None;
+    let mut load_vpack = None;
+    let mut save_vpack = None;
     let mut host = "127.0.0.1".to_owned();
     let mut port = 8080u16;
-    let mut capacity = 4096usize;
+    let mut api_key = None;
+    let mut cors_origins = Vec::new();
+    let mut max_seq = None;
     let mut max_sessions = 1usize;
     let mut warm_snapshot = None;
-    let mut spec_enabled = false;
+    let mut spec_type = SpecType::None;
     let mut draft_tokens = 4usize;
     let mut options = DecodeOptions {
         kv_format: KvFormat::Fp16,
         ..Default::default()
     };
+    let mut kv_auto = false;
     while let Some(flag) = args.next() {
         let mut arg = || {
             args.next()
@@ -193,110 +360,362 @@ pub fn run_server() -> Result<(), Box<dyn Error>> {
         };
         match flag.as_str() {
             "--model" => dir = Some(PathBuf::from(arg()?)),
-            "--load-vpack" => cache = Some(PathBuf::from(arg()?)),
+            "--gguf" => gguf = Some(PathBuf::from(arg()?)),
+            "--mmproj" => mmproj = Some(PathBuf::from(arg()?)),
+            "--load-vpack" => load_vpack = Some(PathBuf::from(arg()?)),
+            "--save-vpack" => save_vpack = Some(PathBuf::from(arg()?)),
             "--host" => host = arg()?,
             "--port" => port = arg()?.parse()?,
-            "--max-seq" => capacity = arg()?.parse()?,
+            "--api-key" => api_key = Some(arg()?),
+            "--cors-origin" => {
+                for origin in arg()?.split(',') {
+                    let trimmed = origin.trim();
+                    if !trimmed.is_empty() {
+                        cors_origins.push(trimmed.to_owned());
+                    }
+                }
+            }
+            "--max-seq" => max_seq = Some(arg()?.parse()?),
             "--max-sessions" => max_sessions = arg()?.parse()?,
             "--spec-draft-tokens" => draft_tokens = arg()?.parse()?,
             "--spec-type" => {
-                spec_enabled = match arg()?.as_str() {
-                    "none" => false,
-                    "ngram" => true,
+                spec_type = match arg()?.as_str() {
+                    "none" => SpecType::None,
+                    "ngram" => SpecType::Ngram,
+                    "mtp" => SpecType::Mtp,
                     _ => return Err(USAGE.into()),
                 }
             }
             "--warm-snapshot" => warm_snapshot = Some(PathBuf::from(arg()?)),
             "--graph" => options.graph = true,
-            "--kv-format" => {
-                options.kv_format = match arg()?.as_str() {
-                    "fp16" => KvFormat::Fp16,
-                    "int8" => KvFormat::Int8,
-                    "fp32" => KvFormat::Fp32,
-                    _ => return Err(USAGE.into()),
+            "--kv-format" => match KvFormatSelection::parse(&arg()?) {
+                Some(KvFormatSelection::Auto) => {
+                    kv_auto = true;
                 }
-            }
+                Some(KvFormatSelection::Fixed(fmt)) => {
+                    kv_auto = false;
+                    options.kv_format = fmt;
+                }
+                None => return Err(USAGE.into()),
+            },
             "--help" | "-h" => {
                 println!("{USAGE}");
-                return Ok(());
+                return Ok(None);
             }
             _ => return Err(USAGE.into()),
         }
     }
-    let dir = dir.ok_or(USAGE)?;
+    let source = match (dir, gguf) {
+        (Some(d), None) => ModelSource::DenseDir(d),
+        (None, Some(g)) => ModelSource::GgufFile(g),
+        (Some(_), Some(_)) => return Err("specify either --model DIR or --gguf FILE, not both".into()),
+        (None, None) => return Err(USAGE.into()),
+    };
     if max_sessions == 0 || draft_tokens == 0 {
         return Err("max-sessions and spec-draft-tokens must be positive".into());
     }
-    if capacity == 0 {
+    if max_seq == Some(0) {
         return Err("max-seq must be positive".into());
     }
-    let name = dir
-        .canonicalize()
-        .unwrap_or_else(|_| dir.clone())
-        .file_name()
-        .ok_or("missing model name")?
-        .to_string_lossy()
-        .into_owned();
+    Ok(Some(ServerArgs {
+        source,
+        mmproj,
+        load_vpack,
+        save_vpack,
+        host,
+        port,
+        api_key,
+        cors_origins,
+        max_seq,
+        max_sessions,
+        warm_snapshot,
+        spec_type,
+        draft_tokens,
+        options,
+        kv_auto,
+    }))
+}
+
+#[cfg(windows)]
+mod signal_handler {
+    use crate::prod_middleware::ShutdownController;
+    use std::sync::OnceLock;
+
+    static SHUTDOWN: OnceLock<ShutdownController> = OnceLock::new();
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+
+    unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> i32 {
+        if let Some(ctrl) = SHUTDOWN.get() {
+            ctrl.begin_shutdown();
+            return 1;
+        }
+        0
+    }
+
+    pub fn install(ctrl: ShutdownController) {
+        let _ = SHUTDOWN.set(ctrl);
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(ctrl_handler), 1);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod signal_handler {
+    use crate::prod_middleware::ShutdownController;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static SIGNALLED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+
+    extern "C" fn handle_sig(_sig: i32) {
+        SIGNALLED.store(true, Ordering::Release);
+    }
+
+    pub fn install(ctrl: ShutdownController) {
+        unsafe {
+            let _ = signal(2, handle_sig); // SIGINT
+            let _ = signal(15, handle_sig); // SIGTERM
+        }
+        std::thread::spawn(move || loop {
+            if SIGNALLED.load(Ordering::Acquire) {
+                ctrl.begin_shutdown();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        });
+    }
+}
+
+pub fn run_server() -> Result<(), Box<dyn Error>> {
+    let Some(cfg) = parse_args(std::env::args().skip(1))? else {
+        return Ok(());
+    };
     let driver = CudaDriver::load()?;
     let device = driver.find_sm70_device()?;
-    let load_slot = || -> Result<_, Box<dyn Error>> {
-        let ctx = driver.retain_primary(device.ordinal)?;
-        Ok(if let Some(cache) = &cache {
-            vpack_cache::load(cache, capacity, ctx, options)?
-        } else {
-            load_model_with_options(
-                &dir,
-                QwenConfig::from_json(dir.join("config.json"), capacity)?,
-                ctx,
-                options,
-            )?
-        })
+    let (mut backend, tok, name, kind, capacity, kv_label) = match &cfg.source {
+        ModelSource::DenseDir(dir) => {
+            if matches!(cfg.spec_type, SpecType::Mtp) {
+                return Err("--spec-type mtp is only supported with Qwen4 GGUF models".into());
+            }
+            let mut capacity = cfg.max_seq.unwrap_or(4096);
+            let mut options = cfg.options;
+            if cfg.kv_auto {
+                let ctx = driver.retain_primary(device.ordinal)?;
+                let probe_cfg = if let Some(cache) = &cfg.load_vpack {
+                    vpack_cache::load_config(cache, capacity)?
+                } else {
+                    QwenConfig::from_json(dir.join("config.json"), capacity)?
+                };
+                let free_vram = query_free_vram_bytes(&ctx)?;
+                let weight_bytes = estimate_dense_model_weight_bytes(&probe_cfg)
+                    .saturating_mul(cfg.max_sessions as u64);
+                let avail_after_weights = free_vram.saturating_sub(weight_bytes);
+                let decision = select_kv_format_for_budget(
+                    KvGeometry::from_qwen_config(&probe_cfg),
+                    capacity,
+                    cfg.max_sessions,
+                    avail_after_weights,
+                    DEFAULT_HEADROOM_BYTES,
+                    false,
+                );
+                options.kv_format = decision.effective_format;
+                if decision.effective_context_len > 0 && decision.effective_context_len < capacity {
+                    capacity = decision.effective_context_len;
+                }
+                eprintln!("[kv-policy] {}", decision.format_summary());
+            }
+            let name = dir
+                .canonicalize()
+                .unwrap_or_else(|_| dir.clone())
+                .file_name()
+                .ok_or("missing model name")?
+                .to_string_lossy()
+                .into_owned();
+            let load_slot = || -> Result<_, Box<dyn Error>> {
+                let ctx = driver.retain_primary(device.ordinal)?;
+                Ok(if let Some(cache) = &cfg.load_vpack {
+                    vpack_cache::load(cache, capacity, ctx, options)?
+                } else {
+                    load_model_with_options(
+                        dir,
+                        QwenConfig::from_json(dir.join("config.json"), capacity)?,
+                        ctx,
+                        options,
+                    )?
+                })
+            };
+            let primary = load_slot()?;
+            let others = (1..cfg.max_sessions)
+                .map(|_| load_slot())
+                .collect::<Result<Vec<_>, _>>()?;
+            if cfg.kv_auto {
+                let ctx = driver.retain_primary(device.ordinal)?;
+                if let Ok(post_free) = query_free_vram_bytes(&ctx) {
+                    eprintln!(
+                        "[kv-policy] post-load free_vram_mib={:.1}",
+                        post_free as f64 / (1024.0 * 1024.0)
+                    );
+                }
+            }
+            let tok = if let Some(cache) = &cfg.load_vpack {
+                vpack_cache::load_tokenizer(cache)?
+            } else {
+                Tokenizer::load(dir.join("tokenizer.json"))?
+            };
+            let config = primary.config();
+            let layout = scheduler::SessionSnapshotLayout {
+                num_layers: config.num_layers,
+                num_kv_heads: config.layer.num_kv_heads,
+                head_dim: config.layer.head_dim,
+                context: capacity,
+                vocab: config.vocab_size,
+            };
+            let warm_tokens = cfg
+                .warm_snapshot
+                .as_deref()
+                .map(|p| layout.load(p).map(|s| s.committed_tokens))
+                .transpose()?;
+            let kind = config.model_type;
+            let kv = match options.kv_format {
+                KvFormat::Fp16 => "fp16",
+                KvFormat::Fp32 => "fp32",
+                KvFormat::Int8 => "int8",
+                KvFormat::Q4 => "q4",
+            };
+            (
+                scheduler::ModelBackend::Dense {
+                    primary,
+                    others,
+                    warm_tokens,
+                },
+                tok,
+                name,
+                kind,
+                capacity,
+                kv,
+            )
+        }
+        ModelSource::GgufFile(path) => {
+            let arch = gguf_architecture(path)?;
+            let gguf_kind = scheduler::resolve_gguf_backend(arch.as_deref());
+            let capacity = cfg.max_seq.unwrap_or_else(|| gguf_kind.default_capacity());
+            let name = path
+                .file_stem()
+                .or_else(|| path.file_name())
+                .ok_or("missing GGUF model name")?
+                .to_string_lossy()
+                .into_owned();
+            let tok = load_gguf_tokenizer(path)?;
+            let ctx = driver.retain_primary(device.ordinal)?;
+            let backend = match gguf_kind {
+                scheduler::GgufBackendKind::Hybrid => {
+                    if matches!(cfg.spec_type, SpecType::Mtp) {
+                        return Err("--spec-type mtp is only supported with Qwen4 GGUF models".into());
+                    }
+                    let mut model = HybridModel::load_cached(
+                        path,
+                        ctx,
+                        capacity,
+                        cfg.save_vpack.as_deref(),
+                        cfg.load_vpack.as_deref(),
+                    )?;
+                    model.set_graph(cfg.options.graph);
+                    scheduler::ModelBackend::Hybrid(Box::new(model))
+                }
+                scheduler::GgufBackendKind::Qwen4 => {
+                    let use_mtp = matches!(cfg.spec_type, SpecType::Mtp);
+                    let spec_method = match cfg.spec_type {
+                        SpecType::None => SpeculativeMethod::None,
+                        SpecType::Ngram => SpeculativeMethod::Ngram {
+                            min_n: 2,
+                            max_n: 5,
+                            draft_tokens: cfg.draft_tokens,
+                        },
+                        SpecType::Mtp => SpeculativeMethod::Mtp {
+                            draft_tokens: cfg.draft_tokens,
+                        },
+                    };
+                    let mut model = Qwen4Model::load_with_mtp(path, ctx, capacity, use_mtp)?;
+                    model.set_graph(cfg.options.graph);
+                    scheduler::ModelBackend::Qwen4 {
+                        model: Box::new(model),
+                        spec_method,
+                    }
+                }
+            };
+            (backend, tok, name, ModelType::Qwen3, capacity, "fp32")
+        }
     };
-    let mut model = load_slot()?;
-    let mut others = (1..max_sessions)
-        .map(|_| load_slot())
-        .collect::<Result<Vec<_>, _>>()?;
-    let tok = if let Some(cache) = &cache {
-        vpack_cache::load_tokenizer(cache)?
-    } else {
-        Tokenizer::load(dir.join("tokenizer.json"))?
+    let backend_name = backend.kind_name();
+    let spec_enabled = matches!(cfg.spec_type, SpecType::Ngram);
+    let chat_template = match &cfg.source {
+        ModelSource::DenseDir(dir) => ChatTemplate::load_from_model_dir(dir)
+            .or_else(|| cfg.load_vpack.as_deref().and_then(ChatTemplate::load_from_model_dir)),
+        ModelSource::GgufFile(path) => ChatTemplate::load_from_gguf(path),
     };
-    let config = model.config();
-    let layout = scheduler::SessionSnapshotLayout {
-        num_layers: config.num_layers,
-        num_kv_heads: config.layer.num_kv_heads,
-        head_dim: config.layer.head_dim,
-        context: capacity,
-        vocab: config.vocab_size,
+    let vision = match &cfg.mmproj {
+        Some(mmproj_path) => Some(Arc::new(VisionRuntime::load_mmproj(
+            mmproj_path,
+            device.ordinal,
+        )?)),
+        None => None,
     };
-    let warm_tokens = warm_snapshot
-        .as_deref()
-        .map(|p| layout.load(p).map(|s| s.committed_tokens))
-        .transpose()?;
-    let kind = config.model_type;
-    let kv = match options.kv_format {
-        KvFormat::Fp16 => "fp16",
-        KvFormat::Fp32 => "fp32",
-        KvFormat::Int8 => "int8",
-    };
+    let auth = cfg.build_auth_config();
+    let cors = cfg.build_cors_config();
+    let shutdown = ShutdownController::new();
+    signal_handler::install(shutdown.clone());
+    {
+        let shutdown_watcher = shutdown.clone();
+        thread::spawn(move || {
+            while !shutdown_watcher.is_draining() {
+                thread::sleep(Duration::from_millis(50));
+            }
+            eprintln!("[shutdown] signal received, draining in-flight requests...");
+            if shutdown_watcher.wait_for_drain(Duration::from_secs(30)) {
+                eprintln!("[shutdown] all in-flight requests drained cleanly");
+            } else {
+                eprintln!(
+                    "[shutdown] drain timeout reached with {} in-flight requests",
+                    shutdown_watcher.in_flight()
+                );
+            }
+            std::process::exit(0);
+        });
+    }
     let (queue, jobs) = sync_channel(32);
     let metrics = Arc::new(Mutex::new(scheduler::Metrics::default()));
     let routes = Arc::new(Routes {
         kind,
         queue,
         metrics: metrics.clone(),
+        auth,
+        cors,
+        shutdown,
+        chat_template,
+        vision,
         health: format!(
-            r#"{{"status":"ok","device":{},"model":{},"kv_format":"{kv}","graph":{}}}"#,
+            r#"{{"status":"ok","backend":"{backend_name}","device":{},"model":{},"kv_format":"{kv_label}","graph":{}}}"#,
             quote(&device.name),
             quote(&name),
-            options.graph
+            cfg.options.graph
         ),
         models: format!(
             r#"{{"object":"list","data":[{{"id":{},"object":"model","created":0,"owned_by":"voltasass"}}]}}"#,
             quote(&name)
         ),
     });
-    let listener = TcpListener::bind((host.as_str(), port))?;
+    let listener = TcpListener::bind((cfg.host.as_str(), cfg.port))?;
     for _ in 0..32 {
         let listener = listener.try_clone()?;
         let routes = routes.clone();
@@ -318,17 +737,15 @@ pub fn run_server() -> Result<(), Box<dyn Error>> {
     }
     println!("Listening on http://{}", listener.local_addr()?);
     io::stdout().flush()?;
-    scheduler::run(
-        &mut model,
-        &mut others,
+    scheduler::run_backend(
+        &mut backend,
         MeteredTokenizer::new(tok),
         jobs,
         &name,
         capacity,
         metrics,
         spec_enabled,
-        draft_tokens,
-        warm_tokens,
+        cfg.draft_tokens,
     )?;
     Ok(())
 }
@@ -359,6 +776,11 @@ mod tests {
             kind: ModelType::Qwen3,
             queue,
             metrics: metrics.clone(),
+            auth: AuthConfig::disabled(),
+            cors: CorsConfig::wildcard(),
+            shutdown: ShutdownController::new(),
+            chat_template: None,
+            vision: None,
         };
         let body = r#"{"prompt":"test","timeout_ms":1}"#;
         let post=format!("POST /v1/completions HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len());
@@ -392,5 +814,35 @@ mod tests {
             "GET /metrics HTTP/1.1\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
         );
         assert!(legacy.contains(r#""saved_prefill_tokens":3"#));
+    }
+
+    #[test]
+    fn parse_args_supports_kv_format_auto() {
+        let auto = parse_args(
+            [
+                "--model",
+                "models/Qwen3-8B",
+                "--kv-format",
+                "auto",
+                "--max-seq",
+                "32768",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(auto.kv_auto);
+        assert_eq!(auto.max_seq, Some(32768));
+
+        let fixed = parse_args(
+            ["--model", "models/Qwen3-8B", "--kv-format", "int8"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!fixed.kv_auto);
+        assert_eq!(fixed.options.kv_format, KvFormat::Int8);
     }
 }

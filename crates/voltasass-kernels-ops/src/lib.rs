@@ -2,8 +2,6 @@
 //! device-side position/token-id CUDA Graph kernels, and multi-token batched RoPE).
 mod emit;
 mod sm70_ext;
-pub mod spec_ops;
-pub use spec_ops::*;
 
 use emit::{Kernel, NO_SB};
 use sm70_ext::{ffma_neg_c, i2f_u32, ldg_off, lds_uniform, shfl_bfly, stg_off, sts};
