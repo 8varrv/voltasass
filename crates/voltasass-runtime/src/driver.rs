@@ -501,6 +501,56 @@ impl Drop for PinnedUpload {
     }
 }
 
+/// Reusable page-locked destination for stream-ordered D2H downloads.
+pub struct PinnedDownload {
+    ctx: CudaContext,
+    ptr: H,
+    bytes: usize,
+}
+
+impl PinnedDownload {
+    pub fn new(ctx: &CudaContext, bytes: usize) -> R<Self> {
+        let _guard = ctx.enter()?;
+        let mut ptr = ptr::null_mut();
+        call!(ctx.0.api, cuMemAllocHost_v2(&mut ptr, bytes))?;
+        Ok(Self { ctx: ctx.clone(), ptr, bytes })
+    }
+
+    /// Enqueue a stream-ordered device-to-host copy into this page-locked buffer.
+    ///
+    /// # Safety
+    /// Prior reads from this buffer must have completed. Synchronize `stream`
+    /// before reading via `as_slice`, and submit outside stream capture.
+    pub unsafe fn enqueue_from(
+        &mut self, src: &DeviceBuffer, bytes: usize, stream: &CudaStream,
+    ) -> R<()> {
+        if bytes > self.bytes || bytes > src.bytes
+            || self.ctx.as_raw() != src.ctx.as_raw() || self.ctx.as_raw() != stream.ctx.as_raw()
+        {
+            return Err(RuntimeError::InvalidArg("invalid pinned download size or context"));
+        }
+        let _guard = self.ctx.enter()?;
+        call!(self.ctx.0.api, cuMemcpyDtoHAsync_v2(self.ptr, src.ptr, bytes, stream.raw))
+    }
+
+    /// View the downloaded page-locked bytes as a slice of `T` after stream sync.
+    ///
+    /// # Safety
+    /// The caller must ensure the stream copy has completed and `len * size_of::<T>() <= bytes`.
+    pub unsafe fn as_slice<T: DeviceScalar>(&self, len: usize) -> &[T] {
+        debug_assert!(len * mem::size_of::<T>() <= self.bytes);
+        unsafe { std::slice::from_raw_parts(self.ptr.cast::<T>(), len) }
+    }
+}
+
+impl Drop for PinnedDownload {
+    fn drop(&mut self) {
+        if let Ok(_guard) = self.ctx.enter() {
+            unsafe { (self.ctx.0.api.cuMemFreeHost)(self.ptr); }
+        }
+    }
+}
+
 pub struct DeviceBuffer {
     ctx: CudaContext,
     ptr: u64,

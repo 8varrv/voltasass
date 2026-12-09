@@ -1603,6 +1603,53 @@ impl DFlash2DraftModel {
         self.scratch.proj_h.copy_to(dst)
     }
 
+    /// Borrow the device buffer holding `proj_h [block_size - 1, selector_rank]`
+    /// for stream-ordered pinned D2H downloads.
+    pub fn proj_h_buffer(&self) -> &DeviceBuffer {
+        &self.scratch.proj_h
+    }
+
+    /// Run Candidate Selector Greedy Walk over pre-extracted per-step top-K candidates
+    /// `all_cands[t]` (sorted descending by unary logit) and `proj_h_host [>= steps, selector_rank]`.
+    pub fn select_candidates_from_topk(
+        &self,
+        anchor: usize,
+        all_cands: &[Vec<(usize, f32)>],
+        proj_h_host: &[f32],
+    ) -> Vec<usize> {
+        let steps = all_cands.len();
+        let rank = self.selector.rank;
+        let mut draft_tokens = Vec::with_capacity(steps);
+        let mut ctx_vec = vec![0.0f32; rank];
+        let mut pred = anchor;
+        for t in 0..steps {
+            let cands = &all_cands[t];
+            let pred_row = &self.selector.predecessor_bf16[pred * rank..(pred + 1) * rank];
+            let ph_row = &proj_h_host[t * rank..(t + 1) * rank];
+            for r in 0..rank {
+                ctx_vec[r] = bf16_to_f32(pred_row[r]) * ph_row[r];
+            }
+            let mut best_id = cands[0].0;
+            let mut best_score = f32::NEG_INFINITY;
+            for &(cand_id, unary) in cands {
+                let succ_row =
+                    &self.selector.successor_bf16[cand_id * rank..(cand_id + 1) * rank];
+                let mut dot = 0.0f32;
+                for r in 0..rank {
+                    dot += ctx_vec[r] * bf16_to_f32(succ_row[r]);
+                }
+                let score = unary + dot;
+                if score > best_score {
+                    best_score = score;
+                    best_id = cand_id;
+                }
+            }
+            pred = best_id;
+            draft_tokens.push(pred);
+        }
+        draft_tokens
+    }
+
     /// Run Candidate Selector Greedy Walk (or plain argmax when `use_selector == false`)
     /// over `draft_logits_host [steps, vocab]` (`1 <= steps <= W-1`) and `proj_h_host [>= steps, selector_rank]`.
     pub fn select_candidates(
@@ -1615,7 +1662,6 @@ impl DFlash2DraftModel {
         let vocab = self.selector.vocab_size;
         let steps = draft_logits_host.len() / vocab;
         let top_k = self.selector.top_k.min(vocab);
-        let rank = self.selector.rank;
         debug_assert!(steps >= 1 && steps <= self.config.block_size - 1);
         debug_assert_eq!(draft_logits_host.len(), steps * vocab);
 
@@ -1647,36 +1693,7 @@ impl DFlash2DraftModel {
         if !use_selector {
             return all_cands.into_iter().map(|v| v[0].0).collect();
         }
-
-        let mut draft_tokens = Vec::with_capacity(steps);
-        let mut ctx_vec = vec![0.0f32; rank];
-        let mut pred = anchor;
-        for t in 0..steps {
-            let cands = &all_cands[t];
-            let pred_row = &self.selector.predecessor_bf16[pred * rank..(pred + 1) * rank];
-            let ph_row = &proj_h_host[t * rank..(t + 1) * rank];
-            for r in 0..rank {
-                ctx_vec[r] = bf16_to_f32(pred_row[r]) * ph_row[r];
-            }
-            let mut best_id = cands[0].0;
-            let mut best_score = f32::NEG_INFINITY;
-            for &(cand_id, unary) in cands {
-                let succ_row =
-                    &self.selector.successor_bf16[cand_id * rank..(cand_id + 1) * rank];
-                let mut dot = 0.0f32;
-                for r in 0..rank {
-                    dot += ctx_vec[r] * bf16_to_f32(succ_row[r]);
-                }
-                let score = unary + dot;
-                if score > best_score {
-                    best_score = score;
-                    best_id = cand_id;
-                }
-            }
-            pred = best_id;
-            draft_tokens.push(pred);
-        }
-        draft_tokens
+        self.select_candidates_from_topk(anchor, &all_cands, proj_h_host)
     }
 }
 

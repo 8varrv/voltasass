@@ -21,9 +21,13 @@ use voltasass_kernels_gemm::{
 pub(super) mod ops;
 type ResultT<T> = gguf_loader::R<T>;
 const STATE: usize = 48 * 128 * 128;
-const REC: usize = STATE + 3 * 10240;
+const CONV_HIST: usize = 3 * 10240;
+const REC: usize = STATE + CONV_HIST;
 const RECORD: usize = 10240 + 48 + 48;
 const VERIFY_ROWS: usize = 8;
+const GDN_LAYERS: usize = 48;
+const QKV_WIDTH: usize = 10240;
+const GATES_WIDTH: usize = 96;
 const HYBRID_PREFILL_BLOCK: usize = 128;
 const HYBRID_EOS_TOKEN_IDS: [usize; 2] = [248046, 248044];
 
@@ -128,6 +132,109 @@ struct Ops {
     conv: CudaFunction,
     rec: CudaFunction,
     gated_norm: CudaFunction,
+    conv_seq: [CudaFunction; VERIFY_ROWS - 1],
+    conv_hist_settle: CudaFunction,
+    rec_steps: [CudaFunction; VERIFY_ROWS - 1],
+    rec_commit1: [CudaFunction; VERIFY_ROWS - 1],
+    gated_norm_batch: CudaFunction,
+    topk_tiles: CudaFunction,
+}
+struct HybridVerifyWorkspace {
+    // Drop captured graphs before their device allocations.
+    verify_graphs: [Option<CudaGraphExec>; VERIFY_ROWS - 1],
+    verify_dflash_graphs: [Option<CudaGraphExec>; VERIFY_ROWS - 1],
+    dflash_layer_ids: Vec<usize>,
+    settle_full_graphs: [Option<CudaGraphExec>; VERIFY_ROWS - 1],
+    settle_partial_graphs: [Option<CudaGraphExec>; VERIFY_ROWS - 1],
+    before_conv: DeviceBuffer,
+    gdn_raw: DeviceBuffer,
+    gdn_qkv: DeviceBuffer,
+    gdn_gates: DeviceBuffer,
+    dflash_capture: Option<DeviceBuffer>,
+    dflash_capture_cap: usize,
+    dflash_embed: Option<DeviceBuffer>,
+    dflash_topk_dev: Option<DeviceBuffer>,
+    dflash_topk_k: usize,
+    pinned_winners: voltasass_runtime::PinnedDownload,
+    pinned_topk: Option<voltasass_runtime::PinnedDownload>,
+    pinned_proj_h: Option<voltasass_runtime::PinnedDownload>,
+    pinned_proj_h_elems: usize,
+}
+impl HybridVerifyWorkspace {
+    fn new(ctx: &CudaContext) -> R<Self> {
+        let alloc = |n| ctx.alloc(n * 4);
+        Ok(Self {
+            verify_graphs: Default::default(),
+            verify_dflash_graphs: Default::default(),
+            dflash_layer_ids: Vec::new(),
+            settle_full_graphs: Default::default(),
+            settle_partial_graphs: Default::default(),
+            before_conv: alloc(GDN_LAYERS * CONV_HIST)?,
+            gdn_raw: alloc(GDN_LAYERS * (VERIFY_ROWS - 2) * QKV_WIDTH)?,
+            gdn_qkv: alloc(GDN_LAYERS * VERIFY_ROWS * QKV_WIDTH)?,
+            gdn_gates: alloc(GDN_LAYERS * VERIFY_ROWS * GATES_WIDTH)?,
+            dflash_capture: None,
+            dflash_capture_cap: 0,
+            dflash_embed: None,
+            dflash_topk_dev: None,
+            dflash_topk_k: 0,
+            pinned_winners: voltasass_runtime::PinnedDownload::new(ctx, VERIFY_ROWS * 8)?,
+            pinned_topk: None,
+            pinned_proj_h: None,
+            pinned_proj_h_elems: 0,
+        })
+    }
+    fn before_conv_ptr(&self, gdn_layer: usize) -> u64 {
+        self.before_conv.device_ptr() + (gdn_layer * CONV_HIST * 4) as u64
+    }
+    fn gdn_raw_ptr(&self, gdn_layer: usize, slot: usize) -> u64 {
+        self.gdn_raw.device_ptr()
+            + ((gdn_layer * (VERIFY_ROWS - 2) + slot) * QKV_WIDTH * 4) as u64
+    }
+    fn gdn_qkv_ptr(&self, gdn_layer: usize, j: usize) -> u64 {
+        self.gdn_qkv.device_ptr() + ((gdn_layer * VERIFY_ROWS + j) * QKV_WIDTH * 4) as u64
+    }
+    fn gdn_gates_ptr(&self, gdn_layer: usize, j: usize) -> u64 {
+        self.gdn_gates.device_ptr() + ((gdn_layer * VERIFY_ROWS + j) * GATES_WIDTH * 4) as u64
+    }
+    fn ensure_dflash_buffers(
+        &mut self,
+        ctx: &CudaContext,
+        target_layer_ids: &[usize],
+        cap_rows: usize,
+        top_k: usize,
+        selector_rank: usize,
+    ) -> R<()> {
+        let num_layers = target_layer_ids.len();
+        let cap_elems = cap_rows * num_layers * H;
+        let cap_changed = self.dflash_capture.is_none() || self.dflash_capture_cap < cap_elems;
+        if cap_changed || self.dflash_layer_ids != target_layer_ids {
+            // Invalidate DFlash verify graphs before replacing capture buffer or layer IDs.
+            self.verify_dflash_graphs = Default::default();
+            self.dflash_layer_ids = target_layer_ids.to_vec();
+        }
+        if cap_changed {
+            self.dflash_capture = Some(ctx.alloc(cap_elems * 4)?);
+            self.dflash_capture_cap = cap_elems;
+        }
+        if self.dflash_embed.is_none() {
+            self.dflash_embed = Some(ctx.alloc(VERIFY_ROWS * H * 4)?);
+        }
+        let max_steps = VERIFY_ROWS - 1;
+        if self.dflash_topk_dev.is_none() || self.dflash_topk_k < top_k {
+            let bytes = max_steps * ops::TOPK_TILES as usize * top_k * 8;
+            self.dflash_topk_dev = Some(ctx.alloc(bytes)?);
+            self.pinned_topk = Some(voltasass_runtime::PinnedDownload::new(ctx, bytes)?);
+            self.dflash_topk_k = top_k;
+        }
+        let proj_elems = max_steps * selector_rank;
+        if self.pinned_proj_h.is_none() || self.pinned_proj_h_elems < proj_elems {
+            self.pinned_proj_h =
+                Some(voltasass_runtime::PinnedDownload::new(ctx, proj_elems * 4)?);
+            self.pinned_proj_h_elems = proj_elems;
+        }
+        Ok(())
+    }
 }
 struct HybridPrefillWorkspace {
     max_m: usize,
@@ -161,8 +268,9 @@ impl HybridPrefillWorkspace {
     }
 }
 pub struct HybridModel {
-    // Drop the executable before its captured kernels and allocations.
+    // Drop the executables before their captured kernels and allocations.
     decode_graph: Option<CudaGraphExec>,
+    verify_ws: Option<HybridVerifyWorkspace>,
     prefill_ws: Option<HybridPrefillWorkspace>,
     gdn_runner: GdnChunkedRunner,
     ctx_shifter: Option<ContextShiftRunner>,
@@ -280,12 +388,43 @@ impl HybridModel {
             conv: load(ops::conv())?,
             rec: load(ops::recurrent())?,
             gated_norm: load(ops::gated_rmsnorm())?,
+            conv_seq: [
+                load(ops::conv_sequence(2))?,
+                load(ops::conv_sequence(3))?,
+                load(ops::conv_sequence(4))?,
+                load(ops::conv_sequence(5))?,
+                load(ops::conv_sequence(6))?,
+                load(ops::conv_sequence(7))?,
+                load(ops::conv_sequence(8))?,
+            ],
+            conv_hist_settle: load(ops::conv_history_settle())?,
+            rec_steps: [
+                load(ops::recurrent_steps(1, false))?,
+                load(ops::recurrent_steps(2, false))?,
+                load(ops::recurrent_steps(3, false))?,
+                load(ops::recurrent_steps(4, false))?,
+                load(ops::recurrent_steps(5, false))?,
+                load(ops::recurrent_steps(6, false))?,
+                load(ops::recurrent_steps(7, false))?,
+            ],
+            rec_commit1: [
+                load(ops::recurrent_steps(2, true))?,
+                load(ops::recurrent_steps(3, true))?,
+                load(ops::recurrent_steps(4, true))?,
+                load(ops::recurrent_steps(5, true))?,
+                load(ops::recurrent_steps(6, true))?,
+                load(ops::recurrent_steps(7, true))?,
+                load(ops::recurrent_steps(8, true))?,
+            ],
+            gated_norm_batch: load(ops::gated_rmsnorm_batch())?,
+            topk_tiles: load(ops::topk_tiles())?,
         };
         let gdn_runner = GdnChunkedRunner::new(&ctx)?;
         ctx.synchronize()?;
         let resident_bytes = before.saturating_sub(ctx.memory_info()?.0);
         Ok(Self {
             decode_graph: None,
+            verify_ws: None,
             prefill_ws: None,
             gdn_runner,
             ctx_shifter: None,
@@ -891,6 +1030,264 @@ impl HybridModel {
         }
         Ok(())
     }
+
+    /// Fixed-address verify forward pass (`2 <= m <= VERIFY_ROWS`) using fused
+    /// `conv_sequence(m)` + `recurrent_steps_commit1(m)` + `gated_rmsnorm_batch`.
+    /// Commits only `S_1` to the 48-layer GDN state; tokens `1..m` evaluate in
+    /// registers so no 156.9 MB snapshot/rollback copy is ever required.
+    fn forward_verify_commit1(
+        &self,
+        ws: &HybridVerifyWorkspace,
+        m: usize,
+        profile: bool,
+        capture: Option<(&[usize], u64)>,
+        t: &mut HybridRun,
+    ) -> R<()> {
+        debug_assert!((2..=VERIFY_ROWS).contains(&m));
+        let e = &self.engine;
+        let s = &self.s;
+        let p = DeviceBuffer::device_ptr;
+        let m32 = m as u32;
+        let mut gdn_layer = 0usize;
+        for (layer_idx, (layer, cache)) in self.weights.layers.iter().zip(&self.state).enumerate() {
+            let start = profile.then(Instant::now);
+            self.norm(&layer.norm, Some(m32))?;
+            match (&layer.mixer, cache) {
+                (
+                    Mixer::Gdn {
+                        input: w,
+                        a,
+                        dt,
+                        conv,
+                        norm,
+                    },
+                    Cache::Gdn(state),
+                ) => {
+                    self.batch_project(w, p(&s.n), p(&s.input), m32)?;
+                    let qkv_out = ws.gdn_qkv_ptr(gdn_layer, 0);
+                    let gates_out = ws.gdn_gates_ptr(gdn_layer, 0);
+                    let before_conv = ws.before_conv_ptr(gdn_layer);
+                    let raw_out = ws.gdn_raw_ptr(gdn_layer, 0);
+                    launch!(
+                        e,
+                        self.ops.conv_seq[m - 2],
+                        80,
+                        128;
+                        p(&s.input),
+                        p(conv),
+                        p(state) + (STATE * 4) as u64,
+                        p(a),
+                        p(dt),
+                        gates_out,
+                        qkv_out,
+                        before_conv,
+                        raw_out
+                    )?;
+                    launch!(
+                        e,
+                        self.ops.rec_commit1[m - 2],
+                        768,
+                        256;
+                        qkv_out,
+                        gates_out,
+                        p(state),
+                        p(&s.mix)
+                    )?;
+                    launch_grid!(
+                        e,
+                        self.ops.gated_norm_batch,
+                        [48, m32, 1],
+                        128;
+                        p(&s.mix),
+                        p(norm),
+                        p(&s.input) + 10240 * 4
+                    )?;
+                    gdn_layer += 1;
+                }
+                (Mixer::Full { input: w, qn, kn }, Cache::Full(kc, vc)) => {
+                    self.batch_project(w, p(&s.n), p(&s.input), m32)?;
+                    for i in 0..m {
+                        let input = row(&s.input, i, w.n as usize);
+                        let position = row(&s.position, i, 2);
+                        launch!(
+                            e,
+                            self.ops.prep_qkv,
+                            28,
+                            128;
+                            input,
+                            p(qn),
+                            p(&s.q),
+                            p(&s.cos),
+                            p(&s.sin),
+                            position,
+                            input + 12288 * 4,
+                            p(kn),
+                            p(kc),
+                            p(vc)
+                        )?;
+                        unsafe {
+                            self.ops.attention.launch_with_gate(
+                                &e.stream,
+                                p(&s.q),
+                                p(kc),
+                                p(vc),
+                                row(&s.mix, i, 6144),
+                                p(&s.lse),
+                                position + 4,
+                                self.ops.splits,
+                                0.0625,
+                                Some(input),
+                            )?;
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+            self.batch_project(&layer.out, p(&s.mix), p(&s.out), m32)?;
+            launch!(
+                e,
+                e.fused,
+                m32,
+                NORM_THREADS;
+                p(&s.out),
+                p(&s.x),
+                p(&layer.post),
+                p(&s.x),
+                p(&s.n),
+                m32,
+                H as u32,
+                1e-6f32
+            )?;
+            self.batch_project(&layer.gu, p(&s.n), p(&s.input), m32)?;
+            prefill::layout(
+                e,
+                &e.batch.silu,
+                p(&s.input),
+                p(&s.mid),
+                [0; 2],
+                [I as u32, m32, 1],
+                [I as u32, 0],
+                [I as u32, 0],
+            )?;
+            self.batch_project(&layer.down, p(&s.mid), p(&s.out), m32)?;
+            let elements = m32 * H as u32;
+            launch!(e, e.add, elements.div_ceil(128), 128; p(&s.out), p(&s.x), p(&s.x), elements)?;
+            if let Some((layer_ids, dst_ptr)) = capture {
+                if let Some(slot) = layer_ids.iter().position(|&id| id == layer_idx) {
+                    prefill::layout(
+                        e,
+                        &e.batch.copy,
+                        p(&s.x),
+                        dst_ptr + (slot * H * 4) as u64,
+                        [0; 2],
+                        [H as u32, m32, 1],
+                        [H as u32, 0],
+                        [(layer_ids.len() * H) as u32, 0],
+                    )?;
+                }
+            }
+            if let Some(start) = start {
+                e.stream.synchronize()?;
+                match cache {
+                    Cache::Full(..) => t.attention += start.elapsed(),
+                    Cache::Gdn(_) => t.gdn += start.elapsed(),
+                }
+            }
+        }
+        let head_start = profile.then(Instant::now);
+        self.norm(&self.weights.final_norm, Some(m32))?;
+        self.batch_project(&self.weights.head, p(&s.n), p(&s.logits), m32)?;
+        for i in 0..m {
+            self.reduce_row(i)?;
+        }
+        if let Some(start) = head_start {
+            e.stream.synchronize()?;
+            t.head += start.elapsed();
+        }
+        Ok(())
+    }
+
+    /// Lightweight GDN state & conv-history settle after `commit1` verify.
+    /// `committed` is `accepted + 1` in `1..=m`.
+    fn settle_verify(&self, ws: &HybridVerifyWorkspace, m: usize, committed: usize) -> R<()> {
+        debug_assert!((1..=m).contains(&committed));
+        let e = &self.engine;
+        let p = DeviceBuffer::device_ptr;
+        let mut gdn_layer = 0usize;
+        for cache in &self.state {
+            if let Cache::Gdn(state) = cache {
+                if committed < m {
+                    let bc = ws.before_conv_ptr(gdn_layer);
+                    let stride = (QKV_WIDTH * 4) as u64;
+                    let (s0, s1, s2) = match committed {
+                        1 => (bc, bc + stride, bc + 2 * stride),
+                        2 => (bc + stride, bc + 2 * stride, ws.gdn_raw_ptr(gdn_layer, 0)),
+                        3 => (
+                            bc + 2 * stride,
+                            ws.gdn_raw_ptr(gdn_layer, 0),
+                            ws.gdn_raw_ptr(gdn_layer, 1),
+                        ),
+                        c => (
+                            ws.gdn_raw_ptr(gdn_layer, c - 4),
+                            ws.gdn_raw_ptr(gdn_layer, c - 3),
+                            ws.gdn_raw_ptr(gdn_layer, c - 2),
+                        ),
+                    };
+                    launch!(
+                        e,
+                        self.ops.conv_hist_settle,
+                        20,
+                        128;
+                        s0,
+                        s1,
+                        s2,
+                        p(state) + (STATE * 4) as u64
+                    )?;
+                }
+                if committed > 1 {
+                    let tail_steps = committed - 1;
+                    launch!(
+                        e,
+                        self.ops.rec_steps[tail_steps - 1],
+                        768,
+                        256;
+                        ws.gdn_qkv_ptr(gdn_layer, 1),
+                        ws.gdn_gates_ptr(gdn_layer, 1),
+                        p(state),
+                        p(&self.s.mix)
+                    )?;
+                }
+                gdn_layer += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn run_settle_verify(
+        &self,
+        ws: &mut HybridVerifyWorkspace,
+        m: usize,
+        committed: usize,
+        use_graph: bool,
+    ) -> R<()> {
+        if committed == m {
+            let slot = m - 2;
+            let mut graph = ws.settle_full_graphs[slot].take();
+            let res = segment(&self.engine.stream, use_graph.then_some(&mut graph), || {
+                self.settle_verify(ws, m, committed)
+            });
+            ws.settle_full_graphs[slot] = graph;
+            res
+        } else {
+            let slot = committed - 1;
+            let mut graph = ws.settle_partial_graphs[slot].take();
+            let res = segment(&self.engine.stream, use_graph.then_some(&mut graph), || {
+                self.settle_verify(ws, m, committed)
+            });
+            ws.settle_partial_graphs[slot] = graph;
+            res
+        }
+    }
     pub fn generate(
         &mut self,
         prompt: &[usize],
@@ -930,145 +1327,209 @@ impl HybridModel {
         let mut proposal = Vec::with_capacity(width);
         let mut target = Vec::with_capacity(width + 1);
         let mut controller = AdaptiveDraftController::new(width);
+        let use_commit1 = width > 0 && width + 1 <= VERIFY_ROWS;
         let mut checkpoint = Vec::new();
-        let records = (width > 0)
+        let records = (width > 0 && !use_commit1)
             .then(|| self.engine.ctx.alloc((width + 1) * 48 * RECORD * 4))
             .transpose()?;
         const { assert!(REC % (4 * 128) == 0) };
         for cache in &self.state {
             if let Cache::Gdn(r) = cache {
                 launch!(&self.engine,self.ops.zero,(REC / (4 * 128)) as u32,128;r.device_ptr())?;
-                if width > 0 {
+                if width > 0 && !use_commit1 {
                     checkpoint.push(self.engine.ctx.alloc(REC * 4)?);
                 }
             }
         }
-        // The graph binds to resident model buffers. Tape addresses for
-        // speculative recording vary per step, so those steps run eagerly.
-        let mut graph = self.decode_graph.take();
-        let mut run = HybridRun::default();
-        let start = Instant::now();
-        if self.chunked_gdn && prompt.len() >= GDN_CHUNK_SIZE {
-            self.prefill_chunked_prompt(prompt, 0, true, profile, &mut run)?;
-            self.engine.stream.synchronize()?;
-            let mut winner = [0u32; 2];
-            self.s.id.copy_to(&mut winner)?;
-            require((winner[0] as usize) < VOCAB, "no finite hybrid logits")?;
-            history.push(winner[0] as usize);
-        } else {
-            for (pos, &id) in prompt.iter().enumerate() {
-                let last = pos + 1 == prompt.len();
-                let next = self.step(
-                    id,
-                    pos,
-                    last,
-                    false,
-                    &mut run,
-                    self.graph.then_some(&mut graph),
-                )?;
-                if last {
-                    history.push(next);
-                }
-            }
+        if use_commit1 && self.verify_ws.is_none() {
+            self.verify_ws = Some(HybridVerifyWorkspace::new(&self.engine.ctx)?);
         }
-        run.ttft = start.elapsed();
-        let start = Instant::now();
-        while history.len() - prompt.len() < count {
-            let pos = history.len() - 1;
-            let last = history[pos];
-            let remaining = count - (history.len() - prompt.len());
-            let k = (if adaptive {
-                controller.draft_tokens()
+        let mut graph = self.decode_graph.take();
+        let mut ws = self.verify_ws.take();
+        let mut run = HybridRun::default();
+        let res = (|| -> ResultT<()> {
+            let start = Instant::now();
+            if self.chunked_gdn && prompt.len() >= GDN_CHUNK_SIZE {
+                self.prefill_chunked_prompt(prompt, 0, true, profile, &mut run)?;
+                self.engine.stream.synchronize()?;
+                let mut winner = [0u32; 2];
+                self.s.id.copy_to(&mut winner)?;
+                require((winner[0] as usize) < VOCAB, "no finite hybrid logits")?;
+                history.push(winner[0] as usize);
             } else {
-                width
-            })
-            .min(remaining - 1);
-            proposal.clear();
-            if k > 0 && min <= pos {
-                for n in (min..=max.min(pos)).rev() {
-                    let suffix = &history[history.len() - n..];
-                    if let Some(i) = history[..history.len() - 1]
-                        .windows(n)
-                        .rposition(|v| v == suffix)
-                    {
-                        let j = i + n;
-                        proposal.extend_from_slice(&history[j..(j + k).min(history.len())]);
-                        break;
+                for (pos, &id) in prompt.iter().enumerate() {
+                    let last = pos + 1 == prompt.len();
+                    let next = self.step(
+                        id,
+                        pos,
+                        last,
+                        false,
+                        &mut run,
+                        self.graph.then_some(&mut graph),
+                    )?;
+                    if last {
+                        history.push(next);
                     }
                 }
             }
-            if proposal.is_empty() {
-                let next = self.step(
-                    last,
-                    pos,
-                    true,
-                    profile,
-                    &mut run,
-                    self.graph.then_some(&mut graph),
-                )?;
-                history.push(next);
-                continue;
-            }
-            self.snapshot(&checkpoint, false)?;
-            let tape = records
-                .as_ref()
-                .expect("a proposal has replay storage")
-                .device_ptr();
-            target.clear();
-            let mut inputs = std::iter::once(last).chain(proposal.iter().copied());
-            for offset in (0..=proposal.len()).step_by(VERIFY_ROWS) {
-                let m = VERIFY_ROWS.min(proposal.len() + 1 - offset);
-                for (i, id) in inputs.by_ref().take(m).enumerate() {
-                    let embedding = row(&self.weights.embedding[id / 1024], id % 1024, H);
-                    launch!(&self.engine,self.ops.embed,(H/512) as u32,128;embedding,row(&self.s.x,i,H),row(&self.s.position,i,2),(pos + offset + i) as u32)?;
+            run.ttft = start.elapsed();
+            let start = Instant::now();
+            while history.len() - prompt.len() < count {
+                let pos = history.len() - 1;
+                let last = history[pos];
+                let remaining = count - (history.len() - prompt.len());
+                let k = (if adaptive {
+                    controller.draft_tokens()
+                } else {
+                    width
+                })
+                .min(remaining - 1);
+                proposal.clear();
+                if k > 0 && min <= pos {
+                    for n in (min..=max.min(pos)).rev() {
+                        let suffix = &history[history.len() - n..];
+                        if let Some(i) = history[..history.len() - 1]
+                            .windows(n)
+                            .rposition(|v| v == suffix)
+                        {
+                            let j = i + n;
+                            proposal.extend_from_slice(&history[j..(j + k).min(history.len())]);
+                            break;
+                        }
+                    }
                 }
-                self.forward_layers(
-                    m as u32,
-                    profile,
-                    Some(tape + (offset * 48 * RECORD * 4) as u64),
-                    None,
-                    &mut run,
-                )?;
-                let head_start = profile.then(Instant::now);
-                self.norm(&self.weights.final_norm, Some(m as u32))?;
-                self.batch_project(
-                    &self.weights.head,
-                    self.s.n.device_ptr(),
-                    self.s.logits.device_ptr(),
-                    m as u32,
-                )?;
-                for i in 0..m {
-                    self.reduce_row(i)?;
+                if proposal.is_empty() {
+                    let next = self.step(
+                        last,
+                        pos,
+                        true,
+                        profile,
+                        &mut run,
+                        self.graph.then_some(&mut graph),
+                    )?;
+                    history.push(next);
+                    continue;
                 }
-                self.engine.stream.synchronize()?;
-                let mut winners = [0u32; 2 * VERIFY_ROWS];
-                self.s.id.copy_to(&mut winners[..2 * m])?;
-                for pair in winners[..2 * m].chunks_exact(2) {
-                    require((pair[0] as usize) < VOCAB, "no finite hybrid logits")?;
-                    target.push(pair[0] as usize);
+                let m = proposal.len() + 1;
+                if use_commit1 && m <= VERIFY_ROWS {
+                    let ws = ws.as_mut().expect("verify workspace initialized");
+                    for (i, id) in std::iter::once(last)
+                        .chain(proposal.iter().copied())
+                        .enumerate()
+                    {
+                        let embedding = row(&self.weights.embedding[id / 1024], id % 1024, H);
+                        launch!(
+                            &self.engine,
+                            self.ops.embed,
+                            (H / 512) as u32,
+                            128;
+                            embedding,
+                            row(&self.s.x, i, H),
+                            row(&self.s.position, i, 2),
+                            (pos + i) as u32
+                        )?;
+                    }
+                    let use_graph = self.graph && !profile;
+                    let mut vgraph = ws.verify_graphs[m - 2].take();
+                    let vres = segment(
+                        &self.engine.stream,
+                        use_graph.then_some(&mut vgraph),
+                        || self.forward_verify_commit1(ws, m, profile, None, &mut run),
+                    );
+                    ws.verify_graphs[m - 2] = vgraph;
+                    vres?;
+                    if use_graph {
+                        run.graph_launches += 1;
+                    }
+                    unsafe {
+                        ws.pinned_winners
+                            .enqueue_from(&self.s.id, m * 8, &self.engine.stream)?;
+                    }
+                    self.engine.stream.synchronize()?;
+                    let winners = unsafe { ws.pinned_winners.as_slice::<u32>(2 * m) };
+                    target.clear();
+                    for pair in winners.chunks_exact(2) {
+                        require((pair[0] as usize) < VOCAB, "no finite hybrid logits")?;
+                        target.push(pair[0] as usize);
+                    }
+                    let (accepted, bonus) = crate::speculative::verify_greedy(&proposal, &target);
+                    run.accepted += accepted;
+                    run.proposed += proposal.len();
+                    if adaptive {
+                        controller.observe(accepted, proposal.len());
+                    }
+                    if accepted < proposal.len() {
+                        run.rollbacks += 1;
+                    }
+                    self.run_settle_verify(ws, m, accepted + 1, use_graph)?;
+                    history.extend_from_slice(&proposal[..accepted]);
+                    history.push(bonus);
+                    continue;
                 }
-                if let Some(start) = head_start {
-                    run.head += start.elapsed();
+                self.snapshot(&checkpoint, false)?;
+                let tape = records
+                    .as_ref()
+                    .expect("a proposal has replay storage")
+                    .device_ptr();
+                target.clear();
+                let mut inputs = std::iter::once(last).chain(proposal.iter().copied());
+                for offset in (0..=proposal.len()).step_by(VERIFY_ROWS) {
+                    let m = VERIFY_ROWS.min(proposal.len() + 1 - offset);
+                    for (i, id) in inputs.by_ref().take(m).enumerate() {
+                        let embedding = row(&self.weights.embedding[id / 1024], id % 1024, H);
+                        launch!(&self.engine,self.ops.embed,(H/512) as u32,128;embedding,row(&self.s.x,i,H),row(&self.s.position,i,2),(pos + offset + i) as u32)?;
+                    }
+                    self.forward_layers(
+                        m as u32,
+                        profile,
+                        Some(tape + (offset * 48 * RECORD * 4) as u64),
+                        None,
+                        &mut run,
+                    )?;
+                    let head_start = profile.then(Instant::now);
+                    self.norm(&self.weights.final_norm, Some(m as u32))?;
+                    self.batch_project(
+                        &self.weights.head,
+                        self.s.n.device_ptr(),
+                        self.s.logits.device_ptr(),
+                        m as u32,
+                    )?;
+                    for i in 0..m {
+                        self.reduce_row(i)?;
+                    }
+                    self.engine.stream.synchronize()?;
+                    let mut winners = [0u32; 2 * VERIFY_ROWS];
+                    self.s.id.copy_to(&mut winners[..2 * m])?;
+                    for pair in winners[..2 * m].chunks_exact(2) {
+                        require((pair[0] as usize) < VOCAB, "no finite hybrid logits")?;
+                        target.push(pair[0] as usize);
+                    }
+                    if let Some(start) = head_start {
+                        run.head += start.elapsed();
+                    }
                 }
+                let (accepted, bonus) = crate::speculative::verify_greedy(&proposal, &target);
+                run.accepted += accepted;
+                run.proposed += proposal.len();
+                if adaptive {
+                    controller.observe(accepted, proposal.len());
+                }
+                if accepted < proposal.len() {
+                    self.snapshot(&checkpoint, true)?;
+                    run.rollbacks += 1;
+                    self.replay(tape, accepted + 1)?;
+                }
+                history.extend_from_slice(&proposal[..accepted]);
+                history.push(bonus);
             }
-            let (accepted, bonus) = crate::speculative::verify_greedy(&proposal, &target);
-            run.accepted += accepted;
-            run.proposed += proposal.len();
-            if adaptive {
-                controller.observe(accepted, proposal.len());
-            }
-            if accepted < proposal.len() {
-                self.snapshot(&checkpoint, true)?;
-                run.rollbacks += 1;
-                self.replay(tape, accepted + 1)?;
-            }
-            history.extend_from_slice(&proposal[..accepted]);
-            history.push(bonus);
-        }
-        self.engine.stream.synchronize()?;
-        run.decode = start.elapsed();
-        run.tokens = history.split_off(prompt.len());
+            self.engine.stream.synchronize()?;
+            run.decode = start.elapsed();
+            run.tokens = history.split_off(prompt.len());
+            Ok(())
+        })();
         self.decode_graph = graph;
+        self.verify_ws = ws;
+        res?;
         Ok(run)
     }
 
@@ -1408,243 +1869,396 @@ impl HybridModel {
         let target_layer_ids = dcfg.target_layer_ids.clone();
         let mask_token_id = dcfg.mask_token_id;
         let selector_rank = dcfg.selector_rank;
+        let top_k = dcfg.selector_top_k.min(VOCAB);
 
         let mut history = Vec::with_capacity(prompt.len() + count);
         history.extend_from_slice(prompt);
 
-        let mut checkpoint = Vec::new();
-        let records = self
-            .engine
-            .ctx
-            .alloc(block_size * 48 * RECORD * 4)?;
         const { assert!(REC % (4 * 128) == 0) };
         for cache in &self.state {
             if let Cache::Gdn(r) = cache {
                 launch!(&self.engine,self.ops.zero,(REC / (4 * 128)) as u32,128;r.device_ptr())?;
-                checkpoint.push(self.engine.ctx.alloc(REC * 4)?);
             }
         }
 
         let cap_rows = block_size.max(prompt.len().min(HYBRID_PREFILL_BLOCK));
-        let capture_buf = self
-            .engine
-            .ctx
-            .alloc(cap_rows * num_target_layers * H * 4)?;
-        let embed_buf = self.engine.ctx.alloc(block_size * H * 4)?;
-
-        let mut draft_logits_host = vec![0.0f32; (block_size - 1) * VOCAB];
-        let mut proj_h_host = vec![0.0f32; (block_size - 1) * selector_rank];
-        let mut target_greedy = Vec::with_capacity(block_size);
-
-        dflash.reset();
-
-        let mut inner_run = HybridRun::default();
-        let mut timings = DFlash2Timings::default();
-        let p = DeviceBuffer::device_ptr;
-
-        // 1. Prefill target and populate DFlash 2 context KV cache.
-        let t_prefill = Instant::now();
-        let first = if self.chunked_gdn && prompt.len() >= GDN_CHUNK_SIZE {
-            self.prefill_chunked_prompt_inner(
-                prompt,
-                0,
-                true,
-                false,
-                &mut inner_run,
-                Some((dflash, &capture_buf)),
+        if self.verify_ws.is_none() {
+            self.verify_ws = Some(HybridVerifyWorkspace::new(&self.engine.ctx)?);
+        }
+        let mut ws = self.verify_ws.take().expect("verify workspace initialized");
+        let mut decode_graph = self.decode_graph.take();
+        let res = (|| -> ResultT<crate::spec_arch::dflash2::DFlash2Run> {
+            ws.ensure_dflash_buffers(
+                &self.engine.ctx,
+                &target_layer_ids,
+                cap_rows,
+                top_k,
+                selector_rank,
             )?;
-            self.engine.stream.synchronize()?;
-            let mut winner = [0u32; 2];
-            self.s.id.copy_to(&mut winner)?;
-            require((winner[0] as usize) < VOCAB, "no finite hybrid logits")?;
-            winner[0] as usize
-        } else {
-            let mut first_tok = 0usize;
-            for (pos, &id) in prompt.iter().enumerate() {
-                let last = pos + 1 == prompt.len();
-                let embedding =
-                    p(&self.weights.embedding[id / 1024]) + ((id % 1024) * H * 4) as u64;
-                launch!(
-                    &self.engine,
-                    self.ops.embed,
-                    (H / 512) as u32,
-                    128;
-                    embedding,
-                    p(&self.s.x),
-                    p(&self.s.position),
-                    pos as u32
-                )?;
-                let cap_row = p(&capture_buf) + (pos * num_target_layers * H * 4) as u64;
-                self.forward_layers(
-                    1,
-                    false,
-                    None,
-                    Some((&target_layer_ids, cap_row)),
-                    &mut inner_run,
-                )?;
-                if last {
-                    self.norm(&self.weights.final_norm, None)?;
-                    gem(&self.engine, &self.weights.head, p(&self.s.n), p(&self.s.logits))?;
-                    self.reduce_row(0)?;
+
+            let mut target_greedy = Vec::with_capacity(block_size);
+            let mut full_draft = Vec::with_capacity(block_size - 1);
+
+            dflash.reset();
+
+            let mut inner_run = HybridRun::default();
+            let mut timings = DFlash2Timings::default();
+            let p = DeviceBuffer::device_ptr;
+
+            // 1. Prefill target and populate DFlash 2 context KV cache.
+            let t_prefill = Instant::now();
+            let first = {
+                let capture_buf = ws
+                    .dflash_capture
+                    .as_ref()
+                    .expect("dflash capture buffer allocated");
+                if self.chunked_gdn && prompt.len() >= GDN_CHUNK_SIZE {
+                    self.prefill_chunked_prompt_inner(
+                        prompt,
+                        0,
+                        true,
+                        false,
+                        &mut inner_run,
+                        Some((dflash, capture_buf)),
+                    )?;
                     self.engine.stream.synchronize()?;
                     let mut winner = [0u32; 2];
                     self.s.id.copy_to(&mut winner)?;
                     require((winner[0] as usize) < VOCAB, "no finite hybrid logits")?;
-                    first_tok = winner[0] as usize;
+                    winner[0] as usize
+                } else {
+                    let mut first_tok = 0usize;
+                    for (pos, &id) in prompt.iter().enumerate() {
+                        let last = pos + 1 == prompt.len();
+                        let embedding = p(&self.weights.embedding[id / 1024])
+                            + ((id % 1024) * H * 4) as u64;
+                        launch!(
+                            &self.engine,
+                            self.ops.embed,
+                            (H / 512) as u32,
+                            128;
+                            embedding,
+                            p(&self.s.x),
+                            p(&self.s.position),
+                            pos as u32
+                        )?;
+                        let cap_row =
+                            p(capture_buf) + (pos * num_target_layers * H * 4) as u64;
+                        self.forward_layers(
+                            1,
+                            false,
+                            None,
+                            Some((&target_layer_ids, cap_row)),
+                            &mut inner_run,
+                        )?;
+                        if last {
+                            self.norm(&self.weights.final_norm, None)?;
+                            gem(
+                                &self.engine,
+                                &self.weights.head,
+                                p(&self.s.n),
+                                p(&self.s.logits),
+                            )?;
+                            self.reduce_row(0)?;
+                            self.engine.stream.synchronize()?;
+                            let mut winner = [0u32; 2];
+                            self.s.id.copy_to(&mut winner)?;
+                            require((winner[0] as usize) < VOCAB, "no finite hybrid logits")?;
+                            first_tok = winner[0] as usize;
+                        }
+                    }
+                    dflash.update_context(
+                        &self.engine.stream,
+                        p(capture_buf),
+                        prompt.len(),
+                        0,
+                    )?;
+                    self.engine.stream.synchronize()?;
+                    first_tok
                 }
-            }
-            dflash.update_context(&self.engine.stream, p(&capture_buf), prompt.len(), 0)?;
-            self.engine.stream.synchronize()?;
-            first_tok
-        };
-        let ttft = t_prefill.elapsed();
-        history.push(first);
+            };
+            let ttft = t_prefill.elapsed();
+            history.push(first);
 
-        // 2. DFlash 2 speculative decode loop.
-        let mut verify_steps = 0usize;
-        let mut proposed = 0usize;
-        let mut accepted_total = 0usize;
-        let mut rollbacks = 0usize;
+            // 2. DFlash 2 speculative decode loop.
+            let mut verify_steps = 0usize;
+            let mut proposed = 0usize;
+            let mut accepted_total = 0usize;
+            let mut rollbacks = 0usize;
+            let steps = block_size - 1;
+            let capture_ptr = p(ws
+                .dflash_capture
+                .as_ref()
+                .expect("dflash capture buffer allocated"));
+            let embed_ptr = p(ws
+                .dflash_embed
+                .as_ref()
+                .expect("dflash embed buffer allocated"));
 
-        let t_decode = Instant::now();
-        while history.len() - prompt.len() < count {
-            let pos = history.len() - 1;
-            let last = history[pos];
-            let remaining = count - (history.len() - prompt.len());
-            if remaining == 1 {
-                let t_v = Instant::now();
-                let next = self.step(last, pos, true, false, &mut inner_run, None)?;
-                timings.verify += t_v.elapsed();
-                history.push(next);
-                verify_steps += 1;
-                break;
-            }
-            let k = (remaining - 1).min(block_size - 1);
+            let t_decode = Instant::now();
+            while history.len() - prompt.len() < count {
+                let pos = history.len() - 1;
+                let last = history[pos];
+                let remaining = count - (history.len() - prompt.len());
+                if remaining == 1 {
+                    let t_v = Instant::now();
+                    let next = self.step(
+                        last,
+                        pos,
+                        true,
+                        false,
+                        &mut inner_run,
+                        self.graph.then_some(&mut decode_graph),
+                    )?;
+                    timings.verify += t_v.elapsed();
+                    history.push(next);
+                    verify_steps += 1;
+                    break;
+                }
+                let k = (remaining - 1).min(steps);
 
-            // Phase 1: Draft block [anchor, mask_id, ..., mask_id]
-            let t_d = Instant::now();
-            for i in 0..block_size {
-                let tok = if i == 0 { last } else { mask_token_id };
-                let src = row(&self.weights.embedding[tok / 1024], tok % 1024, H);
-                let dst = row(&embed_buf, i, H);
-                launch!(&self.engine, self.engine.copy, (H as u32).div_ceil(128), 128; src, dst, H as u32)?;
-            }
-            let (draft_hidden_ptr, _proj_h_ptr) =
-                dflash.draft_block_hidden(&self.engine.stream, p(&embed_buf), pos)?;
-            if profile {
-                self.engine.stream.synchronize()?;
-                timings.draft += t_d.elapsed();
-            }
+                // Phase 1: Draft block [anchor, mask_id, ..., mask_id]
+                let t_d = Instant::now();
+                for i in 0..block_size {
+                    let tok = if i == 0 { last } else { mask_token_id };
+                    let src = row(&self.weights.embedding[tok / 1024], tok % 1024, H);
+                    let dst = embed_ptr + (i * H * 4) as u64;
+                    launch!(&self.engine, self.engine.copy, (H as u32).div_ceil(128), 128; src, dst, H as u32)?;
+                }
+                let (draft_hidden_ptr, _proj_h_ptr) =
+                    dflash.draft_block_hidden(&self.engine.stream, embed_ptr, pos)?;
+                if profile {
+                    self.engine.stream.synchronize()?;
+                    timings.draft += t_d.elapsed();
+                }
 
-            // Phase 2: Shared LM head over draft_hidden [block_size - 1, H]
-            let t_h = Instant::now();
-            self.batch_project(
-                &self.weights.head,
-                draft_hidden_ptr,
-                p(&self.s.logits),
-                (block_size - 1) as u32,
-            )?;
-            self.engine.stream.synchronize()?;
-            if profile {
-                timings.lm_head += t_h.elapsed();
-            }
-
-            // Phase 3: Candidate Selector (or plain argmax)
-            let t_s = Instant::now();
-            self.s.logits.copy_to(&mut draft_logits_host)?;
-            if use_selector {
-                dflash.copy_proj_h_to(&mut proj_h_host)?;
-            }
-            let full_draft =
-                dflash.select_candidates(last, &draft_logits_host, &proj_h_host, use_selector);
-            let proposal = &full_draft[..k];
-            timings.selector += t_s.elapsed();
-
-            // Phase 4: Target verification (single batch of m = k + 1 <= 8 tokens)
-            let t_v = Instant::now();
-            self.snapshot(&checkpoint, false)?;
-            let tape = records.device_ptr();
-            let m = k + 1;
-            for (i, id) in std::iter::once(last)
-                .chain(proposal.iter().copied())
-                .enumerate()
-            {
-                let embedding = row(&self.weights.embedding[id / 1024], id % 1024, H);
-                launch!(
-                    &self.engine,
-                    self.ops.embed,
-                    (H / 512) as u32,
-                    128;
-                    embedding,
-                    row(&self.s.x, i, H),
-                    row(&self.s.position, i, 2),
-                    (pos + i) as u32
+                // Phase 2: Shared LM head over draft_hidden [block_size - 1, H]
+                let t_h = Instant::now();
+                self.batch_project(
+                    &self.weights.head,
+                    draft_hidden_ptr,
+                    p(&self.s.logits),
+                    steps as u32,
                 )?;
-            }
-            self.forward_layers(
-                m as u32,
-                false,
-                Some(tape),
-                Some((&target_layer_ids, p(&capture_buf))),
-                &mut inner_run,
-            )?;
-            self.norm(&self.weights.final_norm, Some(m as u32))?;
-            self.batch_project(
-                &self.weights.head,
-                p(&self.s.n),
-                p(&self.s.logits),
-                m as u32,
-            )?;
-            for i in 0..m {
-                self.reduce_row(i)?;
-            }
-            self.engine.stream.synchronize()?;
-            let mut winners = [0u32; 2 * VERIFY_ROWS];
-            self.s.id.copy_to(&mut winners[..2 * m])?;
-            target_greedy.clear();
-            for pair in winners[..2 * m].chunks_exact(2) {
-                require((pair[0] as usize) < VOCAB, "no finite hybrid logits")?;
-                target_greedy.push(pair[0] as usize);
-            }
-            let (accepted, bonus) = crate::speculative::verify_greedy(proposal, &target_greedy);
-            if accepted < k {
-                self.snapshot(&checkpoint, true)?;
-                rollbacks += 1;
-                self.replay(tape, accepted + 1)?;
-            }
-            if profile {
-                self.engine.stream.synchronize()?;
-            }
-            timings.verify += t_v.elapsed();
+                if profile {
+                    self.engine.stream.synchronize()?;
+                    timings.lm_head += t_h.elapsed();
+                }
 
-            // Phase 5: Incremental context update for the `accepted + 1` committed tokens
-            if history.len() - prompt.len() + accepted + 1 < count {
-                let t_c = Instant::now();
-                dflash.update_context(&self.engine.stream, p(&capture_buf), accepted + 1, pos)?;
+                // Phase 3: GPU Argmax or GPU Top-K + Pinned D2H + Candidate Selector
+                let t_s = Instant::now();
+                full_draft.clear();
+                if !use_selector {
+                    for i in 0..steps {
+                        self.reduce_row(i)?;
+                    }
+                    unsafe {
+                        ws.pinned_winners.enqueue_from(
+                            &self.s.id,
+                            steps * 8,
+                            &self.engine.stream,
+                        )?;
+                    }
+                    self.engine.stream.synchronize()?;
+                    let winners = unsafe { ws.pinned_winners.as_slice::<u32>(2 * steps) };
+                    for pair in winners.chunks_exact(2) {
+                        require((pair[0] as usize) < VOCAB, "no finite dflash2 draft logits")?;
+                        full_draft.push(pair[0] as usize);
+                    }
+                } else {
+                    let topk_dev = ws
+                        .dflash_topk_dev
+                        .as_ref()
+                        .expect("dflash topk buffer allocated");
+                    launch_grid!(
+                        &self.engine,
+                        self.ops.topk_tiles,
+                        [ops::TOPK_TILES, steps as u32, 1],
+                        32;
+                        p(&self.s.logits),
+                        p(topk_dev),
+                        VOCAB as u32,
+                        top_k as u32
+                    )?;
+                    let topk_pairs = steps * ops::TOPK_TILES as usize * top_k;
+                    let proj_elems = steps * selector_rank;
+                    let pinned_topk = ws
+                        .pinned_topk
+                        .as_mut()
+                        .expect("pinned topk buffer allocated");
+                    let pinned_proj_h = ws
+                        .pinned_proj_h
+                        .as_mut()
+                        .expect("pinned proj_h buffer allocated");
+                    unsafe {
+                        pinned_topk.enqueue_from(topk_dev, topk_pairs * 8, &self.engine.stream)?;
+                        pinned_proj_h.enqueue_from(
+                            dflash.proj_h_buffer(),
+                            proj_elems * 4,
+                            &self.engine.stream,
+                        )?;
+                    }
+                    self.engine.stream.synchronize()?;
+                    let topk_u32 = unsafe { pinned_topk.as_slice::<u32>(topk_pairs * 2) };
+                    let proj_h_slice = unsafe { pinned_proj_h.as_slice::<f32>(proj_elems) };
+                    let all_cands = merge_topk_tiles(topk_u32, steps, top_k);
+                    full_draft.extend(dflash.select_candidates_from_topk(
+                        last,
+                        &all_cands,
+                        proj_h_slice,
+                    ));
+                }
+                let proposal = &full_draft[..k];
+                timings.selector += t_s.elapsed();
+
+                // Phase 4: Target verification (single batch of m = k + 1 <= 8 tokens)
+                // using commit1 GDN recurrence + cached Verify & Settle CUDA Graphs.
+                let t_v = Instant::now();
+                let m = k + 1;
+                for (i, id) in std::iter::once(last)
+                    .chain(proposal.iter().copied())
+                    .enumerate()
+                {
+                    let embedding = row(&self.weights.embedding[id / 1024], id % 1024, H);
+                    launch!(
+                        &self.engine,
+                        self.ops.embed,
+                        (H / 512) as u32,
+                        128;
+                        embedding,
+                        row(&self.s.x, i, H),
+                        row(&self.s.position, i, 2),
+                        (pos + i) as u32
+                    )?;
+                }
+                let mut vgraph = ws.verify_dflash_graphs[m - 2].take();
+                let vres = segment(
+                    &self.engine.stream,
+                    self.graph.then_some(&mut vgraph),
+                    || {
+                        self.forward_verify_commit1(
+                            &ws,
+                            m,
+                            false,
+                            Some((&target_layer_ids, capture_ptr)),
+                            &mut inner_run,
+                        )
+                    },
+                );
+                ws.verify_dflash_graphs[m - 2] = vgraph;
+                vres?;
+                unsafe {
+                    ws.pinned_winners
+                        .enqueue_from(&self.s.id, m * 8, &self.engine.stream)?;
+                }
+                self.engine.stream.synchronize()?;
+                let winners = unsafe { ws.pinned_winners.as_slice::<u32>(2 * m) };
+                target_greedy.clear();
+                for pair in winners.chunks_exact(2) {
+                    require((pair[0] as usize) < VOCAB, "no finite hybrid logits")?;
+                    target_greedy.push(pair[0] as usize);
+                }
+                let (accepted, bonus) =
+                    crate::speculative::verify_greedy(proposal, &target_greedy);
+                if accepted < k {
+                    rollbacks += 1;
+                }
+                self.run_settle_verify(&mut ws, m, accepted + 1, self.graph)?;
                 if profile {
                     self.engine.stream.synchronize()?;
                 }
-                timings.ctx_update += t_c.elapsed();
+                timings.verify += t_v.elapsed();
+
+                // Phase 5: Incremental context update for the `accepted + 1` committed tokens
+                if history.len() - prompt.len() + accepted + 1 < count {
+                    let t_c = Instant::now();
+                    dflash.update_context(
+                        &self.engine.stream,
+                        capture_ptr,
+                        accepted + 1,
+                        pos,
+                    )?;
+                    if profile {
+                        self.engine.stream.synchronize()?;
+                    }
+                    timings.ctx_update += t_c.elapsed();
+                }
+
+                history.extend_from_slice(&proposal[..accepted]);
+                history.push(bonus);
+                verify_steps += 1;
+                proposed += k;
+                accepted_total += accepted;
             }
+            self.engine.stream.synchronize()?;
+            let decode = t_decode.elapsed();
 
-            history.extend_from_slice(&proposal[..accepted]);
-            history.push(bonus);
-            verify_steps += 1;
-            proposed += k;
-            accepted_total += accepted;
-        }
-        self.engine.stream.synchronize()?;
-        let decode = t_decode.elapsed();
-
-        Ok(DFlash2Run {
-            tokens: history.split_off(prompt.len()),
-            ttft,
-            decode,
-            verify_steps,
-            proposed,
-            accepted: accepted_total,
-            rollbacks,
-            timings,
-        })
+            Ok(DFlash2Run {
+                tokens: history.split_off(prompt.len()),
+                ttft,
+                decode,
+                verify_steps,
+                proposed,
+                accepted: accepted_total,
+                rollbacks,
+                timings,
+            })
+        })();
+        self.decode_graph = decode_graph;
+        self.verify_ws = Some(ws);
+        res
     }
+}
+
+/// Merge GPU `dflash2_topk_tiles` output (`[steps, TOPK_TILES, k, 2]` u32 words of
+/// `(id, val_bits)`) into exact descending `top_k` `(id, val)` lists per step,
+/// breaking ties by smaller token ID to match `top_k_candidates` exactly.
+fn merge_topk_tiles(tile_u32: &[u32], steps: usize, k: usize) -> Vec<Vec<(usize, f32)>> {
+    let per_step_pairs = ops::TOPK_TILES as usize * k;
+    let mut out = Vec::with_capacity(steps);
+    for s in 0..steps {
+        let slice = &tile_u32[s * per_step_pairs * 2..(s + 1) * per_step_pairs * 2];
+        let mut top: Vec<(usize, f32)> = Vec::with_capacity(k);
+        let mut min_val = f32::NEG_INFINITY;
+        let mut min_id = usize::MAX;
+        for pair in slice.chunks_exact(2) {
+            let id_u32 = pair[0];
+            if id_u32 == u32::MAX {
+                continue;
+            }
+            let id = id_u32 as usize;
+            let val = f32::from_bits(pair[1]);
+            if top.len() < k {
+                top.push((id, val));
+                if top.len() == k {
+                    top.sort_unstable_by(|a, b| {
+                        b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                    });
+                    let last = top[k - 1];
+                    min_id = last.0;
+                    min_val = last.1;
+                }
+            } else if val > min_val || (val == min_val && id < min_id) {
+                let mut pos = k - 1;
+                while pos > 0 {
+                    let prev = top[pos - 1];
+                    if val > prev.1 || (val == prev.1 && id < prev.0) {
+                        top[pos] = prev;
+                        pos -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                top[pos] = (id, val);
+                let last = top[k - 1];
+                min_id = last.0;
+                min_val = last.1;
+            }
+        }
+        if top.len() < k {
+            top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        }
+        out.push(top);
+    }
+    out
 }
