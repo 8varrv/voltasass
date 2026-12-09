@@ -829,6 +829,9 @@ impl QwenModel {
         self.e.stream().synchronize()?;
         self.full_graph.clear();
         self.head_graph = None;
+        if let Some(sc) = self.verify_scratch.as_mut() {
+            sc.clear_graphs();
+        }
         Ok(())
     }
 

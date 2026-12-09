@@ -76,6 +76,11 @@ pub(crate) struct VerifyScratch {
 }
 
 impl VerifyScratch {
+    pub(crate) fn clear_graphs(&mut self) {
+        self.graphs.clear();
+        self.full_graphs.clear();
+    }
+
     fn new(
         e: &DecodeEngine,
         layer: &ResidentLayer,
