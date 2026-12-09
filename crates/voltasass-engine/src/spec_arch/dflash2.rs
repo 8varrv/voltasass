@@ -192,6 +192,7 @@ pub struct DFlash2Timings {
 #[derive(Debug, Clone, Default)]
 pub struct DFlash2Run {
     pub tokens: Vec<usize>,
+    pub reused: usize,
     pub ttft: Duration,
     pub decode: Duration,
     pub verify_steps: usize,
@@ -826,6 +827,7 @@ pub struct DFlash2DraftModel {
     kv_caches: Vec<DFlash2KvCache>,
     kv_stride: usize,
     ctx_len: usize,
+    shifted: bool,
     ops: DFlash2Ops,
     scratch: DFlash2Scratch,
     selector: CandidateSelectorHost,
@@ -1073,6 +1075,7 @@ impl DFlash2DraftModel {
             kv_caches,
             kv_stride,
             ctx_len: 0,
+            shifted: false,
             ops,
             scratch,
             selector,
@@ -1096,8 +1099,26 @@ impl DFlash2DraftModel {
         self.ctx_len
     }
 
+    pub fn shifted(&self) -> bool {
+        self.shifted
+    }
+
+    pub fn can_truncate_context(&self, len: usize) -> bool {
+        !self.shifted && len <= self.ctx_len
+    }
+
+    pub fn truncate_context(&mut self, len: usize) -> bool {
+        if self.can_truncate_context(len) {
+            self.ctx_len = len;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn reset(&mut self) {
         self.ctx_len = 0;
+        self.shifted = false;
     }
 
     fn ensure_rope_capacity(&mut self, needed_pos: usize) -> R<()> {
@@ -1270,6 +1291,7 @@ impl DFlash2DraftModel {
             let write_slot = if self.ctx_len + chunk <= win {
                 self.ctx_len
             } else {
+                self.shifted = true;
                 let keep = win.saturating_sub(chunk);
                 let shift_from = self.ctx_len.saturating_sub(keep);
                 if keep > 0 && shift_from > 0 {

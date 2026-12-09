@@ -267,11 +267,20 @@ impl HybridPrefillWorkspace {
         })
     }
 }
+const MAX_PREFIX_CHECKPOINTS: usize = 2;
+
+struct HybridPrefixCheckpoint {
+    tokens: Vec<usize>,
+    gdn_state: Vec<DeviceBuffer>,
+    has_dflash_ctx: bool,
+}
+
 pub struct HybridModel {
     // Drop the executables before their captured kernels and allocations.
     decode_graph: Option<CudaGraphExec>,
     verify_ws: Option<HybridVerifyWorkspace>,
     prefill_ws: Option<HybridPrefillWorkspace>,
+    prefix_cache: Vec<HybridPrefixCheckpoint>,
     gdn_runner: GdnChunkedRunner,
     ctx_shifter: Option<ContextShiftRunner>,
     engine: DecodeEngine,
@@ -432,6 +441,7 @@ impl HybridModel {
             decode_graph: None,
             verify_ws: None,
             prefill_ws: None,
+            prefix_cache: Vec::new(),
             gdn_runner,
             ctx_shifter: None,
             engine: e,
@@ -454,6 +464,131 @@ impl HybridModel {
     }
     pub fn chunked_gdn_enabled(&self) -> bool {
         self.chunked_gdn
+    }
+    pub fn clear_prefix_cache(&mut self) {
+        for cp in &mut self.prefix_cache {
+            cp.tokens.clear();
+            cp.has_dflash_ctx = false;
+        }
+    }
+
+    /// Standard llama.cpp/vLLM-style hybrid prefix cache lookup: finds the longest
+    /// cached checkpoint whose tokens are a strict prefix of `prompt`, restores the
+    /// 48 GDN recurrent state tensors on GPU (~0.17 ms), truncates DFlash 2 context
+    /// KV if active, and leaves Full-Attention KV `[0..reuse_len)` intact in place.
+    fn restore_or_reset_prefix(
+        &mut self,
+        prompt: &[usize],
+        mut dflash: Option<&mut crate::spec_arch::dflash2::DFlash2DraftModel>,
+    ) -> R<usize> {
+        let best_idx = self
+            .prefix_cache
+            .iter()
+            .enumerate()
+            .filter(|(_, cp)| {
+                !cp.tokens.is_empty()
+                    && cp.tokens.len() < prompt.len()
+                    && prompt.starts_with(&cp.tokens)
+            })
+            .max_by_key(|(_, cp)| cp.tokens.len())
+            .map(|(idx, _)| idx);
+
+        if let Some(idx) = best_idx {
+            let reuse_len = self.prefix_cache[idx].tokens.len();
+            let has_dflash_ctx = self.prefix_cache[idx].has_dflash_ctx;
+            self.snapshot(&self.prefix_cache[idx].gdn_state, true)?;
+            if let Some(df) = dflash.as_deref_mut() {
+                if !(has_dflash_ctx && df.truncate_context(reuse_len)) {
+                    // DFlash 2 sliding window shifted past `reuse_len` (or checkpoint was
+                    // created without DFlash 2): still reuse the 27B target KV + GDN state
+                    // and repopulate DFlash 2's small draft context from the new suffix.
+                    df.reset();
+                }
+            }
+            // Any checkpoint longer than `reuse_len` will have its Full-Attention KV
+            // overwritten by the new suffix; invalidate its tokens while keeping its
+            // GPU buffers allocated for reuse.
+            for cp in &mut self.prefix_cache {
+                if cp.tokens.len() > reuse_len {
+                    cp.tokens.clear();
+                    cp.has_dflash_ctx = false;
+                }
+            }
+            return Ok(reuse_len);
+        }
+
+        self.clear_prefix_cache();
+        const { assert!(REC % (4 * 128) == 0) };
+        for cache in &self.state {
+            if let Cache::Gdn(r) = cache {
+                launch!(
+                    &self.engine,
+                    self.ops.zero,
+                    (REC / (4 * 128)) as u32,
+                    128;
+                    r.device_ptr()
+                )?;
+            }
+        }
+        if let Some(df) = dflash {
+            df.reset();
+        }
+        Ok(0)
+    }
+
+    /// Snapshots the 48 GDN recurrent state tensors at the end of prefill for
+    /// `tokens`. Allocates up to `MAX_PREFIX_CHECKPOINTS` slots lazily and
+    /// gracefully skips caching if free VRAM is insufficient.
+    fn save_prefix_checkpoint(&mut self, tokens: &[usize], has_dflash_ctx: bool) -> R<()> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        if let Some(existing) = self.prefix_cache.iter_mut().find(|cp| cp.tokens == tokens) {
+            existing.has_dflash_ctx |= has_dflash_ctx;
+            return Ok(());
+        }
+        let slot_idx = if let Some(empty) = self
+            .prefix_cache
+            .iter()
+            .position(|cp| cp.tokens.is_empty())
+        {
+            empty
+        } else if self.prefix_cache.len() < MAX_PREFIX_CHECKPOINTS {
+            let mut bufs = Vec::with_capacity(GDN_LAYERS);
+            let mut ok = true;
+            for _ in 0..GDN_LAYERS {
+                match self.engine.ctx.alloc(REC * 4) {
+                    Ok(b) => bufs.push(b),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                return Ok(());
+            }
+            self.prefix_cache.push(HybridPrefixCheckpoint {
+                tokens: Vec::new(),
+                gdn_state: bufs,
+                has_dflash_ctx: false,
+            });
+            self.prefix_cache.len() - 1
+        } else {
+            self.prefix_cache
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, cp)| cp.tokens.len())
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+
+        self.snapshot(&self.prefix_cache[slot_idx].gdn_state, false)?;
+        let slot = &mut self.prefix_cache[slot_idx];
+        slot.tokens.clear();
+        slot.tokens.extend_from_slice(tokens);
+        slot.has_dflash_ctx = has_dflash_ctx;
+        Ok(())
     }
 
     fn step(
@@ -1638,25 +1773,21 @@ impl HybridModel {
             options,
         )?;
 
-        const { assert!(REC % (4 * 128) == 0) };
-        let e = &self.engine;
-        for cache in &self.state {
-            if let Cache::Gdn(r) = cache {
-                launch!(e,self.ops.zero,(REC / (4 * 128)) as u32,128;r.device_ptr())?;
-            }
-        }
+        let reuse_len = self.restore_or_reset_prefix(prompt_tokens, None)?;
+        let suffix = &prompt_tokens[reuse_len..];
 
         let mut graph = self.decode_graph.take();
         let mut run = HybridRun::default();
         let mut logits = vec![0.0f32; VOCAB];
         let result = (|| -> ResultT<Generation> {
-            if self.chunked_gdn && prompt_tokens.len() >= GDN_CHUNK_SIZE {
-                self.prefill_chunked_prompt(prompt_tokens, 0, true, false, &mut run)?;
+            if self.chunked_gdn && suffix.len() >= GDN_CHUNK_SIZE {
+                self.prefill_chunked_prompt(suffix, reuse_len, true, false, &mut run)?;
                 self.engine.stream.synchronize()?;
                 self.s.logits.copy_to(&mut logits)?;
             } else {
-                for (pos, &id) in prompt_tokens.iter().enumerate() {
-                    let last = pos + 1 == prompt_tokens.len();
+                for (i, &id) in suffix.iter().enumerate() {
+                    let pos = reuse_len + i;
+                    let last = i + 1 == suffix.len();
                     self.step_logits(
                         id,
                         pos,
@@ -1667,6 +1798,7 @@ impl HybridModel {
                     )?;
                 }
             }
+            self.save_prefix_checkpoint(prompt_tokens, false)?;
 
             let mut tokens = Vec::with_capacity(params.max_tokens);
             let mut reason;
@@ -1705,8 +1837,8 @@ impl HybridModel {
             Ok(Generation {
                 tokens,
                 reason,
-                reused: 0,
-                prefilled: prompt_tokens.len(),
+                reused: reuse_len,
+                prefilled: suffix.len(),
             })
         })();
         self.decode_graph = graph;
@@ -1901,14 +2033,11 @@ impl HybridModel {
         let mut history = Vec::with_capacity(prompt.len() + count);
         history.extend_from_slice(prompt);
 
-        const { assert!(REC % (4 * 128) == 0) };
-        for cache in &self.state {
-            if let Cache::Gdn(r) = cache {
-                launch!(&self.engine,self.ops.zero,(REC / (4 * 128)) as u32,128;r.device_ptr())?;
-            }
-        }
+        let t_prefill = Instant::now();
+        let reuse_len = self.restore_or_reset_prefix(prompt, Some(dflash))?;
+        let suffix = &prompt[reuse_len..];
 
-        let cap_rows = block_size.max(prompt.len().min(HYBRID_PREFILL_BLOCK));
+        let cap_rows = block_size.max(suffix.len().min(HYBRID_PREFILL_BLOCK));
         if self.verify_ws.is_none() {
             self.verify_ws = Some(HybridVerifyWorkspace::new(&self.engine.ctx)?);
         }
@@ -1926,23 +2055,20 @@ impl HybridModel {
             let mut target_greedy = Vec::with_capacity(block_size);
             let mut full_draft = Vec::with_capacity(block_size - 1);
 
-            dflash.reset();
-
             let mut inner_run = HybridRun::default();
             let mut timings = DFlash2Timings::default();
             let p = DeviceBuffer::device_ptr;
 
-            // 1. Prefill target and populate DFlash 2 context KV cache.
-            let t_prefill = Instant::now();
+            // 1. Prefill target suffix and populate DFlash 2 context KV cache.
             let first = {
                 let capture_buf = ws
                     .dflash_capture
                     .as_ref()
                     .expect("dflash capture buffer allocated");
-                if self.chunked_gdn && prompt.len() >= GDN_CHUNK_SIZE {
+                if self.chunked_gdn && suffix.len() >= GDN_CHUNK_SIZE {
                     self.prefill_chunked_prompt_inner(
-                        prompt,
-                        0,
+                        suffix,
+                        reuse_len,
                         true,
                         false,
                         &mut inner_run,
@@ -1955,8 +2081,9 @@ impl HybridModel {
                     winner[0] as usize
                 } else {
                     let mut first_tok = 0usize;
-                    for (pos, &id) in prompt.iter().enumerate() {
-                        let last = pos + 1 == prompt.len();
+                    for (i, &id) in suffix.iter().enumerate() {
+                        let pos = reuse_len + i;
+                        let last = i + 1 == suffix.len();
                         let embedding = p(&self.weights.embedding[id / 1024])
                             + ((id % 1024) * H * 4) as u64;
                         launch!(
@@ -1970,7 +2097,7 @@ impl HybridModel {
                             pos as u32
                         )?;
                         let cap_row =
-                            p(capture_buf) + (pos * num_target_layers * H * 4) as u64;
+                            p(capture_buf) + (i * num_target_layers * H * 4) as u64;
                         self.forward_layers(
                             1,
                             false,
@@ -1997,14 +2124,15 @@ impl HybridModel {
                     dflash.update_context(
                         &self.engine.stream,
                         p(capture_buf),
-                        prompt.len(),
-                        0,
+                        suffix.len(),
+                        reuse_len,
                     )?;
                     self.engine.stream.synchronize()?;
                     first_tok
                 }
             };
             let ttft = t_prefill.elapsed();
+            self.save_prefix_checkpoint(prompt, !dflash.shifted())?;
             history.push(first);
             let mut stopped = !on_token(first);
 
@@ -2238,6 +2366,7 @@ impl HybridModel {
 
             Ok(DFlash2Run {
                 tokens: history.split_off(prompt.len()),
+                reused: reuse_len,
                 ttft,
                 decode,
                 verify_steps,

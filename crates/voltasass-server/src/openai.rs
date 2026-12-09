@@ -1644,6 +1644,7 @@ fn stream_multimodal(
 }
 
 struct SpecRunSummary {
+    reused: usize,
     proposed: usize,
     accepted: usize,
     steps: usize,
@@ -1764,8 +1765,8 @@ fn stream_callback_tokens(
         Generation {
             tokens,
             reason,
-            reused: 0,
-            prefilled: ids.len(),
+            reused: run.reused,
+            prefilled: ids.len().saturating_sub(run.reused),
         },
         stats,
     ))
@@ -2075,6 +2076,7 @@ fn generate_reply_inner(
                         on_token,
                     )?;
                     Ok(SpecRunSummary {
+                        reused: run.reused,
                         proposed: run.proposed,
                         accepted: run.accepted,
                         steps: run.verify_steps,
@@ -2115,6 +2117,7 @@ fn generate_reply_inner(
                         on_token,
                     )?;
                     Ok(SpecRunSummary {
+                        reused: run.reused,
                         proposed: run.proposed,
                         accepted: run.accepted,
                         steps: run.verify_steps,
@@ -2134,6 +2137,7 @@ fn generate_reply_inner(
                         on_token,
                     )?;
                     Ok(SpecRunSummary {
+                        reused: 0,
                         proposed: run.proposed,
                         accepted: run.accepted,
                         steps: run.steps,

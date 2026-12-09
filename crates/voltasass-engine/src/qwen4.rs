@@ -2978,6 +2978,7 @@ impl Qwen4Model {
 
             Ok(DFlash2Run {
                 tokens,
+                reused: 0,
                 ttft,
                 decode,
                 verify_steps,
