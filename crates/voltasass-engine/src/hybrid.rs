@@ -1854,6 +1854,23 @@ impl HybridModel {
         use_selector: bool,
         profile: bool,
     ) -> ResultT<crate::spec_arch::dflash2::DFlash2Run> {
+        self.generate_with_dflash2_callback(dflash, prompt, count, use_selector, profile, |_| true)
+    }
+
+    /// Streaming variant of `generate_with_dflash2` that invokes `on_token(id)` for every
+    /// committed token (stopping early if `on_token` returns `false`).
+    pub fn generate_with_dflash2_callback<F>(
+        &mut self,
+        dflash: &mut crate::spec_arch::dflash2::DFlash2DraftModel,
+        prompt: &[usize],
+        count: usize,
+        use_selector: bool,
+        profile: bool,
+        mut on_token: F,
+    ) -> ResultT<crate::spec_arch::dflash2::DFlash2Run>
+    where
+        F: FnMut(usize) -> bool,
+    {
         use crate::spec_arch::dflash2::{DFlash2Run, DFlash2Timings};
 
         if count == 0
@@ -1989,6 +2006,7 @@ impl HybridModel {
             };
             let ttft = t_prefill.elapsed();
             history.push(first);
+            let mut stopped = !on_token(first);
 
             // 2. DFlash 2 speculative decode loop.
             let mut verify_steps = 0usize;
@@ -2017,7 +2035,7 @@ impl HybridModel {
             }
 
             let t_decode = Instant::now();
-            while history.len() - prompt.len() < count {
+            while !stopped && history.len() - prompt.len() < count {
                 let pos = history.len() - 1;
                 let last = history[pos];
                 let remaining = count - (history.len() - prompt.len());
@@ -2033,6 +2051,7 @@ impl HybridModel {
                     )?;
                     timings.verify += t_v.elapsed();
                     history.push(next);
+                    let _ = on_token(next);
                     verify_steps += 1;
                     break;
                 }
@@ -2187,8 +2206,16 @@ impl HybridModel {
                 }
                 timings.verify += t_v.elapsed();
 
+                for tok in proposal[..accepted].iter().copied().chain(std::iter::once(bonus)) {
+                    history.push(tok);
+                    if !on_token(tok) {
+                        stopped = true;
+                        break;
+                    }
+                }
+
                 // Phase 5: Incremental context update for the `accepted + 1` committed tokens
-                if history.len() - prompt.len() + accepted + 1 < count {
+                if !stopped && history.len() - prompt.len() < count {
                     let t_c = Instant::now();
                     dflash.update_context(
                         &self.engine.stream,
@@ -2202,8 +2229,6 @@ impl HybridModel {
                     timings.ctx_update += t_c.elapsed();
                 }
 
-                history.extend_from_slice(&proposal[..accepted]);
-                history.push(bonus);
                 verify_steps += 1;
                 proposed += k;
                 accepted_total += accepted;

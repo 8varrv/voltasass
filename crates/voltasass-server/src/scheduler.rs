@@ -3,7 +3,8 @@
 use crate::openai::{generate, Backend, Job, MeteredTokenizer};
 use std::sync::{mpsc::Receiver, Arc, Mutex};
 use voltasass_engine::{
-    hybrid::HybridModel, qwen4::Qwen4Model, QwenModel, Session, SpeculativeMethod,
+    hybrid::HybridModel, qwen4::Qwen4Model, spec_arch::dflash2::DFlash2DraftModel, QwenModel,
+    Session, SpeculativeMethod,
 };
 
 use std::fmt::Write;
@@ -329,10 +330,17 @@ pub enum ModelBackend {
         others: Vec<QwenModel>,
         warm_tokens: Option<Vec<usize>>,
     },
-    Hybrid(Box<HybridModel>),
+    Hybrid {
+        model: Box<HybridModel>,
+        dflash2: Option<Box<DFlash2DraftModel>>,
+        dflash2_use_selector: bool,
+    },
     Qwen4 {
         model: Box<Qwen4Model>,
         spec_method: SpeculativeMethod,
+        dflash2: Option<Box<DFlash2DraftModel>>,
+        dflash2_use_selector: bool,
+        dflash2_draft_tokens: usize,
     },
 }
 
@@ -340,7 +348,7 @@ impl ModelBackend {
     pub fn kind_name(&self) -> &'static str {
         match self {
             Self::Dense { .. } => "dense",
-            Self::Hybrid(_) => "hybrid",
+            Self::Hybrid { .. } => "hybrid",
             Self::Qwen4 { .. } => "qwen4",
         }
     }
@@ -348,7 +356,7 @@ impl ModelBackend {
     pub fn vocab_size(&self) -> usize {
         match self {
             Self::Dense { primary, .. } => primary.config().vocab_size,
-            Self::Hybrid(model) => model.vocab_size(),
+            Self::Hybrid { model, .. } => model.vocab_size(),
             Self::Qwen4 { .. } => GGUF_VOCAB_SIZE,
         }
     }
@@ -381,7 +389,11 @@ pub fn run_backend(
             draft_tokens,
             warm_tokens.take(),
         ),
-        ModelBackend::Hybrid(model) => {
+        ModelBackend::Hybrid {
+            model,
+            dflash2,
+            dflash2_use_selector,
+        } => {
             let vocab = model.vocab_size();
             for (serial, mut job) in jobs.into_iter().enumerate() {
                 if !metrics
@@ -428,7 +440,11 @@ pub fn run_backend(
                 let done = job.done.clone();
                 let result = generate(
                     job,
-                    Backend::Hybrid(model),
+                    Backend::Hybrid {
+                        model,
+                        dflash2: dflash2.as_deref_mut(),
+                        dflash2_use_selector: *dflash2_use_selector,
+                    },
                     &ids,
                     &metrics,
                     &tok,
@@ -439,7 +455,13 @@ pub fn run_backend(
             }
             Ok(())
         }
-        ModelBackend::Qwen4 { model, spec_method } => {
+        ModelBackend::Qwen4 {
+            model,
+            spec_method,
+            dflash2,
+            dflash2_use_selector,
+            dflash2_draft_tokens,
+        } => {
             let vocab = GGUF_VOCAB_SIZE;
             for (serial, mut job) in jobs.into_iter().enumerate() {
                 if !metrics
@@ -486,7 +508,13 @@ pub fn run_backend(
                 let done = job.done.clone();
                 let result = generate(
                     job,
-                    Backend::Qwen4(model, *spec_method),
+                    Backend::Qwen4 {
+                        model,
+                        spec_method: *spec_method,
+                        dflash2: dflash2.as_deref_mut(),
+                        dflash2_use_selector: *dflash2_use_selector,
+                        dflash2_draft_tokens: *dflash2_draft_tokens,
+                    },
                     &ids,
                     &metrics,
                     &tok,

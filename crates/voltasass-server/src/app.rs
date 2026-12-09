@@ -29,6 +29,7 @@ use voltasass_engine::{
     load_model_with_options,
     model::ModelType,
     qwen4::Qwen4Model,
+    spec_arch::dflash2::DFlash2DraftModel,
     tokenizer::Tokenizer,
     vpack_cache, DecodeOptions, KvFormat, QwenConfig, SpeculativeMethod,
 };
@@ -267,13 +268,14 @@ impl Routes {
         }
     }
 }
-const USAGE: &str = "voltasass-server (--model DIR | --gguf FILE) [--mmproj FILE] [--load-vpack DIR] [--save-vpack DIR] [--host 127.0.0.1] [--port 8080] [--api-key KEY] [--cors-origin ORIGIN] [--kv-format auto|fp16|int8|q4|fp32] [--warm-snapshot FILE] [--graph] [--max-seq N] [--max-sessions 1] [--spec-type none|ngram|mtp] [--spec-draft-tokens 4]";
+const USAGE: &str = "voltasass-server (--model DIR | --gguf FILE) [--mmproj FILE] [--load-vpack DIR] [--save-vpack DIR] [--host 127.0.0.1] [--port 8080] [--api-key KEY] [--cors-origin ORIGIN] [--kv-format auto|fp16|int8|q4|fp32] [--warm-snapshot FILE] [--graph] [--max-seq N] [--max-sessions 1] [--spec-type none|ngram|mtp|dflash2] [--spec-draft-tokens 4] [--dflash2 DIR] [--dflash2-no-selector]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpecType {
     None,
     Ngram,
     Mtp,
+    DFlash2,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -297,6 +299,8 @@ pub struct ServerArgs {
     pub warm_snapshot: Option<PathBuf>,
     pub spec_type: SpecType,
     pub draft_tokens: usize,
+    pub dflash2_dir: Option<PathBuf>,
+    pub dflash2_use_selector: bool,
     pub options: DecodeOptions,
     pub kv_auto: bool,
 }
@@ -348,6 +352,8 @@ pub fn parse_args<I: IntoIterator<Item = String>>(
     let mut warm_snapshot = None;
     let mut spec_type = SpecType::None;
     let mut draft_tokens = 4usize;
+    let mut dflash2_dir = None;
+    let mut dflash2_use_selector = true;
     let mut options = DecodeOptions {
         kv_format: KvFormat::Fp16,
         ..Default::default()
@@ -383,9 +389,12 @@ pub fn parse_args<I: IntoIterator<Item = String>>(
                     "none" => SpecType::None,
                     "ngram" => SpecType::Ngram,
                     "mtp" => SpecType::Mtp,
+                    "dflash2" => SpecType::DFlash2,
                     _ => return Err(USAGE.into()),
                 }
             }
+            "--dflash2" => dflash2_dir = Some(PathBuf::from(arg()?)),
+            "--dflash2-no-selector" => dflash2_use_selector = false,
             "--warm-snapshot" => warm_snapshot = Some(PathBuf::from(arg()?)),
             "--graph" => options.graph = true,
             "--kv-format" => match KvFormatSelection::parse(&arg()?) {
@@ -411,6 +420,19 @@ pub fn parse_args<I: IntoIterator<Item = String>>(
         (Some(_), Some(_)) => return Err("specify either --model DIR or --gguf FILE, not both".into()),
         (None, None) => return Err(USAGE.into()),
     };
+    if dflash2_dir.is_some() && spec_type == SpecType::None {
+        spec_type = SpecType::DFlash2;
+    }
+    if spec_type == SpecType::DFlash2 {
+        if dflash2_dir.is_none() {
+            return Err("--spec-type dflash2 requires --dflash2 DIR".into());
+        }
+        if matches!(source, ModelSource::DenseDir(_)) {
+            return Err(
+                "--spec-type dflash2 is only supported with --gguf FILE (Hybrid or Qwen4)".into(),
+            );
+        }
+    }
     if max_sessions == 0 || draft_tokens == 0 {
         return Err("max-sessions and spec-draft-tokens must be positive".into());
     }
@@ -431,6 +453,8 @@ pub fn parse_args<I: IntoIterator<Item = String>>(
         warm_snapshot,
         spec_type,
         draft_tokens,
+        dflash2_dir,
+        dflash2_use_selector,
         options,
         kv_auto,
     }))
@@ -620,12 +644,22 @@ pub fn run_server() -> Result<(), Box<dyn Error>> {
             let ctx = driver.retain_primary(device.ordinal)?;
             let backend = match gguf_kind {
                 scheduler::GgufBackendKind::Hybrid => {
-                    if !matches!(cfg.spec_type, SpecType::None) {
-                        return Err(
-                            "Hybrid GGUF server streaming currently supports only --spec-type none"
-                                .into(),
-                        );
-                    }
+                    let dflash2 = match cfg.spec_type {
+                        SpecType::None => None,
+                        SpecType::DFlash2 => {
+                            let dir = cfg
+                                .dflash2_dir
+                                .as_deref()
+                                .ok_or("--spec-type dflash2 requires --dflash2 DIR")?;
+                            Some(Box::new(DFlash2DraftModel::load(dir, ctx.clone())?))
+                        }
+                        SpecType::Ngram | SpecType::Mtp => {
+                            return Err(
+                                "Hybrid GGUF server streaming supports only --spec-type none or --spec-type dflash2"
+                                    .into(),
+                            );
+                        }
+                    };
                     let mut model = HybridModel::load_cached(
                         path,
                         ctx,
@@ -634,12 +668,16 @@ pub fn run_server() -> Result<(), Box<dyn Error>> {
                         cfg.load_vpack.as_deref(),
                     )?;
                     model.set_graph(cfg.options.graph);
-                    scheduler::ModelBackend::Hybrid(Box::new(model))
+                    scheduler::ModelBackend::Hybrid {
+                        model: Box::new(model),
+                        dflash2,
+                        dflash2_use_selector: cfg.dflash2_use_selector,
+                    }
                 }
                 scheduler::GgufBackendKind::Qwen4 => {
                     let use_mtp = matches!(cfg.spec_type, SpecType::Mtp);
                     let spec_method = match cfg.spec_type {
-                        SpecType::None => SpeculativeMethod::None,
+                        SpecType::None | SpecType::DFlash2 => SpeculativeMethod::None,
                         SpecType::Ngram => SpeculativeMethod::Ngram {
                             min_n: 2,
                             max_n: 5,
@@ -649,11 +687,26 @@ pub fn run_server() -> Result<(), Box<dyn Error>> {
                             draft_tokens: cfg.draft_tokens,
                         },
                     };
+                    let (dflash2, dflash2_draft_tokens) = if cfg.spec_type == SpecType::DFlash2 {
+                        let dir = cfg
+                            .dflash2_dir
+                            .as_deref()
+                            .ok_or("--spec-type dflash2 requires --dflash2 DIR")?;
+                        let dflash = DFlash2DraftModel::load(dir, ctx.clone())?;
+                        let max_k = dflash.config().block_size.saturating_sub(1).min(4).max(1);
+                        let k = cfg.draft_tokens.min(max_k).max(1);
+                        (Some(Box::new(dflash)), k)
+                    } else {
+                        (None, 0)
+                    };
                     let mut model = Qwen4Model::load_with_mtp(path, ctx, capacity, use_mtp)?;
                     model.set_graph(cfg.options.graph);
                     scheduler::ModelBackend::Qwen4 {
                         model: Box::new(model),
                         spec_method,
+                        dflash2,
+                        dflash2_use_selector: cfg.dflash2_use_selector,
+                        dflash2_draft_tokens,
                     }
                 }
             };
@@ -847,5 +900,46 @@ mod tests {
         .unwrap();
         assert!(!fixed.kv_auto);
         assert_eq!(fixed.options.kv_format, KvFormat::Int8);
+    }
+
+    #[test]
+    fn parse_args_supports_dflash2() {
+        let implicit = parse_args(
+            [
+                "--gguf",
+                "models/qwen.gguf",
+                "--dflash2",
+                "models/dflash2",
+                "--dflash2-no-selector",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(implicit.spec_type, SpecType::DFlash2);
+        assert_eq!(implicit.dflash2_dir, Some(PathBuf::from("models/dflash2")));
+        assert!(!implicit.dflash2_use_selector);
+
+        // Missing --dflash2 DIR must fail.
+        assert!(parse_args(
+            ["--gguf", "models/qwen.gguf", "--spec-type", "dflash2"]
+                .into_iter()
+                .map(String::from),
+        )
+        .is_err());
+
+        // Dense --model DIR with --spec-type dflash2 must fail.
+        assert!(parse_args(
+            [
+                "--model",
+                "models/Qwen3-8B",
+                "--dflash2",
+                "models/dflash2",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .is_err());
     }
 }

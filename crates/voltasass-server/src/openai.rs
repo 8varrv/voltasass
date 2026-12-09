@@ -20,7 +20,7 @@ use std::{
     error::Error,
     io,
     sync::{mpsc::SyncSender, Mutex},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use voltasass_engine::{
     chat::ChatMessage,
@@ -31,6 +31,7 @@ use voltasass_engine::{
     model::ModelType,
     qwen4::Qwen4Model,
     sampling::SamplingParams,
+    spec_arch::dflash2::DFlash2DraftModel,
     tokenizer::Tokenizer,
     vlm::VisionSpecialTokens,
     GenerateParams, Generation, QwenModel, Session, SpeculativeMethod, SpeculativeStats,
@@ -1326,8 +1327,18 @@ pub enum Backend<'a> {
     Cached(&'a mut dyn CachedSession),
     Multimodal(&'a mut QwenModel),
     Ngram(&'a mut QwenModel, usize),
-    Hybrid(&'a mut HybridModel),
-    Qwen4(&'a mut Qwen4Model, SpeculativeMethod),
+    Hybrid {
+        model: &'a mut HybridModel,
+        dflash2: Option<&'a mut DFlash2DraftModel>,
+        dflash2_use_selector: bool,
+    },
+    Qwen4 {
+        model: &'a mut Qwen4Model,
+        spec_method: SpeculativeMethod,
+        dflash2: Option<&'a mut DFlash2DraftModel>,
+        dflash2_use_selector: bool,
+        dflash2_draft_tokens: usize,
+    },
 }
 
 const GGUF_EOS_TOKEN_IDS: [usize; 2] = [248046, 248044];
@@ -1490,13 +1501,19 @@ fn stream_multimodal(
     })
 }
 
-fn stream_qwen4(
-    model: &mut Qwen4Model,
+struct SpecRunSummary {
+    proposed: usize,
+    accepted: usize,
+    steps: usize,
+    decode: Duration,
+}
+
+fn stream_callback_tokens(
     tok: &dyn TokenBytes,
     ids: &[usize],
     params: &GenerateParams,
-    spec_method: SpeculativeMethod,
     emit: &mut impl FnMut(GenerationEvent<'_>) -> bool,
+    drive: impl FnOnce(&mut dyn FnMut(usize) -> bool) -> Result<SpecRunSummary, Box<dyn Error>>,
 ) -> Result<(Generation, Option<SpeculativeStats>), Box<dyn Error>> {
     if params.max_tokens == 0 {
         return Ok((
@@ -1513,66 +1530,69 @@ fn stream_qwen4(
     let mut pending = Vec::new();
     let mut reason = StopReason::MaxTokens;
     let mut decode_err: Option<Box<dyn Error>> = None;
-    let run = model.generate_with_spec_callback(ids, params.max_tokens, spec_method, |id| {
-        if GGUF_EOS_TOKEN_IDS.contains(&id) || params.eos_token_ids.contains(&id) {
-            reason = StopReason::Eos(id);
-            return false;
-        }
-        tokens.push(id);
-        let bytes = match tok.token_bytes(id) {
-            Ok(b) => b,
-            Err(e) => {
-                decode_err = Some(e);
+    let run = {
+        let mut on_token = |id: usize| {
+            if GGUF_EOS_TOKEN_IDS.contains(&id) || params.eos_token_ids.contains(&id) {
+                reason = StopReason::Eos(id);
                 return false;
             }
-        };
-        pending.extend_from_slice(bytes);
-        if let Some(hit) = first_stop_pos(&pending, &params.stop_sequences) {
-            if hit > 0
-                && !emit(GenerationEvent::Content(&String::from_utf8_lossy(
-                    &pending[..hit],
-                )))
-            {
-                reason = StopReason::Cancelled;
-            } else {
-                reason = StopReason::StopSequence;
+            tokens.push(id);
+            let bytes = match tok.token_bytes(id) {
+                Ok(b) => b,
+                Err(e) => {
+                    decode_err = Some(e);
+                    return false;
+                }
+            };
+            pending.extend_from_slice(bytes);
+            if let Some(hit) = first_stop_pos(&pending, &params.stop_sequences) {
+                if hit > 0
+                    && !emit(GenerationEvent::Content(&String::from_utf8_lossy(
+                        &pending[..hit],
+                    )))
+                {
+                    reason = StopReason::Cancelled;
+                } else {
+                    reason = StopReason::StopSequence;
+                }
+                pending.clear();
+                return false;
             }
-            pending.clear();
-            return false;
-        }
-        let hold = params
-            .stop_sequences
-            .iter()
-            .filter_map(|s| {
-                (1..=pending.len().min(s.len().saturating_sub(1)))
-                    .rev()
-                    .find(|&n| pending.ends_with(&s.as_bytes()[..n]))
-            })
-            .max()
-            .unwrap_or(0);
-        let mut end = pending.len() - hold;
-        let mut start = 0;
-        while let Err(e) = std::str::from_utf8(&pending[start..end]) {
-            start += e.valid_up_to();
-            match e.error_len() {
-                Some(n) => start += n,
-                None => {
-                    end = start;
-                    break;
+            let hold = params
+                .stop_sequences
+                .iter()
+                .filter_map(|s| {
+                    (1..=pending.len().min(s.len().saturating_sub(1)))
+                        .rev()
+                        .find(|&n| pending.ends_with(&s.as_bytes()[..n]))
+                })
+                .max()
+                .unwrap_or(0);
+            let mut end = pending.len() - hold;
+            let mut start = 0;
+            while let Err(e) = std::str::from_utf8(&pending[start..end]) {
+                start += e.valid_up_to();
+                match e.error_len() {
+                    Some(n) => start += n,
+                    None => {
+                        end = start;
+                        break;
+                    }
                 }
             }
-        }
-        if end > 0 {
-            if !emit(GenerationEvent::Content(&String::from_utf8_lossy(
-                &pending[..end],
-            ))) {
-                reason = StopReason::Cancelled;
-                return false;
+            if end > 0 {
+                if !emit(GenerationEvent::Content(&String::from_utf8_lossy(
+                    &pending[..end],
+                ))) {
+                    reason = StopReason::Cancelled;
+                    return false;
+                }
+                pending.drain(..end);
             }
-            pending.drain(..end);
-        }
-        true
-    })?;
+            true
+        };
+        drive(&mut on_token)?
+    };
     if let Some(err) = decode_err {
         return Err(err);
     }
@@ -1890,28 +1910,98 @@ fn generate_reply_inner(
                 generation
             })
         }
-        Backend::Hybrid(model) => model.generate_stream(
-            tok,
-            ids,
-            &q.policy,
-            Completion::generation_options(&mut q.advanced, q.logprobs, q.constraint.as_ref()),
-            &mut emit_event,
-        ),
-        Backend::Qwen4(model, spec_method) => {
+        Backend::Hybrid {
+            model,
+            dflash2,
+            dflash2_use_selector,
+        } => {
             let options =
                 Completion::generation_options(&mut q.advanced, q.logprobs, q.constraint.as_ref());
-            let use_spec = spec_method != SpeculativeMethod::None
-                && q.policy.sampler.temperature == 0.0
+            let greedy_unconstrained = q.policy.sampler.temperature == 0.0
                 && q.policy.repetition_penalty == 1.0
+                && !q.logprobs
                 && options.advanced.is_none()
                 && options.constraint.is_none();
-            if use_spec {
-                stream_qwen4(model, tok, ids, &q.policy, spec_method, &mut emit_event).map(
-                    |(generation, stats)| {
-                        spec_stats = stats;
-                        generation
-                    },
-                )
+            if let (true, Some(dflash)) = (greedy_unconstrained, dflash2) {
+                stream_callback_tokens(tok, ids, &q.policy, &mut emit_event, |on_token| {
+                    let run = model.generate_with_dflash2_callback(
+                        dflash,
+                        ids,
+                        q.policy.max_tokens,
+                        dflash2_use_selector,
+                        false,
+                        on_token,
+                    )?;
+                    Ok(SpecRunSummary {
+                        proposed: run.proposed,
+                        accepted: run.accepted,
+                        steps: run.verify_steps,
+                        decode: run.decode,
+                    })
+                })
+                .map(|(generation, stats)| {
+                    spec_stats = stats;
+                    generation
+                })
+            } else {
+                model.generate_stream(tok, ids, &q.policy, options, &mut emit_event)
+            }
+        }
+        Backend::Qwen4 {
+            model,
+            spec_method,
+            dflash2,
+            dflash2_use_selector,
+            dflash2_draft_tokens,
+        } => {
+            let options =
+                Completion::generation_options(&mut q.advanced, q.logprobs, q.constraint.as_ref());
+            let greedy_unconstrained = q.policy.sampler.temperature == 0.0
+                && q.policy.repetition_penalty == 1.0
+                && !q.logprobs
+                && options.advanced.is_none()
+                && options.constraint.is_none();
+            if let (true, Some(dflash)) = (greedy_unconstrained, dflash2) {
+                stream_callback_tokens(tok, ids, &q.policy, &mut emit_event, |on_token| {
+                    let run = model.generate_with_dflash2_callback(
+                        dflash,
+                        ids,
+                        q.policy.max_tokens,
+                        dflash2_draft_tokens,
+                        dflash2_use_selector,
+                        false,
+                        on_token,
+                    )?;
+                    Ok(SpecRunSummary {
+                        proposed: run.proposed,
+                        accepted: run.accepted,
+                        steps: run.verify_steps,
+                        decode: run.decode,
+                    })
+                })
+                .map(|(generation, stats)| {
+                    spec_stats = stats;
+                    generation
+                })
+            } else if greedy_unconstrained && spec_method != SpeculativeMethod::None {
+                stream_callback_tokens(tok, ids, &q.policy, &mut emit_event, |on_token| {
+                    let run = model.generate_with_spec_callback(
+                        ids,
+                        q.policy.max_tokens,
+                        spec_method,
+                        on_token,
+                    )?;
+                    Ok(SpecRunSummary {
+                        proposed: run.proposed,
+                        accepted: run.accepted,
+                        steps: run.steps,
+                        decode: run.decode,
+                    })
+                })
+                .map(|(generation, stats)| {
+                    spec_stats = stats;
+                    generation
+                })
             } else {
                 model.generate_stream(tok, ids, &q.policy, options, &mut emit_event)
             }

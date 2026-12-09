@@ -2516,6 +2516,33 @@ impl Qwen4Model {
         )
     }
 
+    /// Streaming variant of `generate_with_dflash2` that invokes `on_token(id)` for every
+    /// committed token (stopping early if `on_token` returns `false`).
+    pub fn generate_with_dflash2_callback<F>(
+        &mut self,
+        dflash: &mut crate::spec_arch::dflash2::DFlash2DraftModel,
+        prompt: &[usize],
+        count: usize,
+        max_draft_tokens: usize,
+        use_selector: bool,
+        profile: bool,
+        on_token: F,
+    ) -> ResultT<crate::spec_arch::dflash2::DFlash2Run>
+    where
+        F: FnMut(usize) -> bool,
+    {
+        self.generate_with_dflash2_tap_callback(
+            dflash,
+            prompt,
+            count,
+            max_draft_tokens,
+            use_selector,
+            profile,
+            Qwen4DFlash2Tap::AttnMixPrev,
+            on_token,
+        )
+    }
+
     /// Same as `generate_with_dflash2`, with configurable 4-stream HC feature tap point.
     #[allow(clippy::too_many_arguments)]
     pub fn generate_with_dflash2_tap(
@@ -2528,6 +2555,34 @@ impl Qwen4Model {
         profile: bool,
         tap: Qwen4DFlash2Tap,
     ) -> ResultT<crate::spec_arch::dflash2::DFlash2Run> {
+        self.generate_with_dflash2_tap_callback(
+            dflash,
+            prompt,
+            count,
+            max_draft_tokens,
+            use_selector,
+            profile,
+            tap,
+            |_| true,
+        )
+    }
+
+    /// Streaming variant of `generate_with_dflash2_tap`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_dflash2_tap_callback<F>(
+        &mut self,
+        dflash: &mut crate::spec_arch::dflash2::DFlash2DraftModel,
+        prompt: &[usize],
+        count: usize,
+        max_draft_tokens: usize,
+        use_selector: bool,
+        profile: bool,
+        tap: Qwen4DFlash2Tap,
+        mut on_token: F,
+    ) -> ResultT<crate::spec_arch::dflash2::DFlash2Run>
+    where
+        F: FnMut(usize) -> bool,
+    {
         use crate::spec_arch::dflash2::{DFlash2Run, DFlash2Timings};
 
         if count == 0
@@ -2679,6 +2734,7 @@ impl Qwen4Model {
             ids.push(first);
             let mut tokens = Vec::with_capacity(count);
             tokens.push(first);
+            let mut stopped = !on_token(first);
 
             let mut histories = Vec::with_capacity(max_draft_tokens + 1);
             let mut embeddings = Vec::with_capacity((max_draft_tokens + 1) * H);
@@ -2691,7 +2747,7 @@ impl Qwen4Model {
 
             // 2. DFlash 2 speculative decode loop.
             let t_decode = Instant::now();
-            while tokens.len() < count {
+            while !stopped && tokens.len() < count {
                 let pos = ids.len() - 1;
                 let last = ids[pos];
                 let remaining = count - tokens.len();
@@ -2711,6 +2767,7 @@ impl Qwen4Model {
                     timings.verify += t_v.elapsed();
                     ids.push(next);
                     tokens.push(next);
+                    let _ = on_token(next);
                     verify_steps += 1;
                     break;
                 }
@@ -2877,6 +2934,10 @@ impl Qwen4Model {
                     tokens.push(token);
                     ids.push(token);
                     committed += 1;
+                    if !on_token(token) {
+                        stopped = true;
+                        break;
+                    }
                     if proposal.get(j) != Some(&token) {
                         break;
                     }
@@ -2899,7 +2960,7 @@ impl Qwen4Model {
                 timings.verify += t_v.elapsed();
 
                 // Phase 5: Incremental context update for the `committed` tokens
-                if tokens.len() < count {
+                if !stopped && tokens.len() < count {
                     let t_c = Instant::now();
                     dflash.update_context(&self.e.stream, cap_ptr, committed, pos)?;
                     if profile {
