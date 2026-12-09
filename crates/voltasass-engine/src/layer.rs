@@ -434,6 +434,7 @@ impl Hidden<'_> {
         )?;
         self.e.stream.synchronize()?;
         self.x.copy_from(x)?;
+        // Order default-stream pageable HtoD before the nonblocking decode stream.
         self.e.ctx.synchronize()
     }
     pub fn download(&self) -> R<Vec<f32>> {
@@ -853,6 +854,7 @@ impl GpuLayer<'_> {
         self.e.stream.synchronize()?;
         self.state.s.k.copy_from(k)?;
         self.state.s.v.copy_from(v)?;
+        // Order default-stream pageable HtoD before the nonblocking decode stream.
         self.e.ctx.synchronize()?;
         self.state.s.prefix = prefix;
         Ok(())

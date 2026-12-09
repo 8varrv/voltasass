@@ -123,6 +123,7 @@ impl VerifyScratch {
             winners: e.ctx.alloc(max_m * 8)?,
             logits_batch,
         };
+        // Order default-stream pageable HtoD (`upload` for `norm_batch`) before the nonblocking stream.
         e.ctx.synchronize()?;
         Ok(scratch)
     }
@@ -213,7 +214,6 @@ pub(crate) fn run(
     } else if need_logits && scratch_slot.as_ref().unwrap().logits_batch.is_none() {
         let max_m = scratch_slot.as_ref().unwrap().max_m;
         scratch_slot.as_mut().unwrap().logits_batch = Some(e.ctx.alloc(max_m * vocab * 4)?);
-        e.ctx.synchronize()?;
     }
     let sc = scratch_slot.as_mut().unwrap();
 

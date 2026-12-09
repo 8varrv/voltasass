@@ -302,6 +302,7 @@ pub(crate) fn run_with_visual(
     // The projection temporary is idle between QKV and the output projection.
     let out = &tmp;
     let lse = alloc(hq)?;
+    // Order default-stream pageable HtoD (`upload` for `ids`/`d_vis`) before the nonblocking stream.
     e.ctx.synchronize()?;
     layout(
         e,
