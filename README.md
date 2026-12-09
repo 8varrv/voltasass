@@ -125,12 +125,14 @@ Speculative decoding with native Multi-Token Prediction (MTP) is governed by two
 - **Total-step condition:** `E[tokens] > (T_draft(k) + T_verify(1+k)) / T_base`
 - **Marginal increment condition:** `alpha^k > (ΔT_draft + ΔT_verify) / T_base`
 
-On a **Tesla V100-PCIE-32GB** running `Qwen4-35B-A3B-IQ4_XS.gguf` (100% greedy parity), extreme SM70 optimization reduced the 30-layer GDN state backup from `62.81 MiB → 2.88 MiB` (cutting workspace VRAM from `79.1 → 23.8 MiB`, `-70%`), fused 4-stream `eh_proj` into a single `multivec` launch, and captured post-processing into persistent `settle_graphs`. Even after these reductions, verification latency hits a floor at `T_verify(M=2) = 10.51 ms` (`1.55×`) against `T_base = 6.76 ms/tok` (`147.86 tok/s`).
+On a **Tesla V100-PCIE-32GB** running `Qwen4-35B-A3B-IQ4_XS.gguf` (100% greedy parity), extreme SM70 optimization reduced the 30-layer GDN state backup from `62.81 MiB → 2.88 MiB` (cutting workspace VRAM from `79.1 → 23.8 MiB`, `-70%`), fused 4-stream `eh_proj` into a single `multivec` launch, and captured post-processing into persistent `settle_graphs`. That implementation reported `T_verify(M=2) = 10.51 ms` (`1.55×`) against `T_base = 6.76 ms/tok` (`147.86 tok/s`). This is an observed host timing region, not a hardware lower bound; asynchronous settle work can also be charged to the next draft region.
 
-Two hardware and architectural factors set this physical floor on SM70, placing the break-even acceptance rate at **~66–74%**:
+Two architectural costs contribute to the measured break-even acceptance rate of **~66–74%**:
 
-- **256-expert Top-8 MoE expansion:** Moving from `M=1` to `M=2` can double the number of active experts (up to `2×`), preventing weight reuse across tokens in the verify batch.
+- **256-expert Top-8 MoE expansion:** Moving from `M=1` to `M=2` can double the number of distinct active experts. The current indexed path issues weight loads and decoding per candidate, including when expert IDs overlap; disjoint experts limit possible cross-token reuse.
 - **Per-draft LM head bandwidth:** Every MTP draft step must read `output.weight` (`248,320 × 2,048` ≈ `254 MiB` ≈ `0.34 ms` on V100 HBM2).
+
+The table below predates the [Verify dispatch rework](results/moe_verify_dispatch_rework.md). The new path retains N8/W4 candidate grids for small M=2/3 projections and fuses each GDN layer's candidate filters plus convolution snapshot into one native SASS launch. `VOLTASASS_QWEN4_VERIFY=legacy` selects the previous path; `optimized` is the default and is fixed at model load. Build, CPU checks and emitter inspection are recorded in the rework note. New V100 throughput and full-model parity measurements are pending.
 
 | Mode | Combined (3 prompts) | Speedup | France | GPU | YAML | Go / No-Go decision |
 |---|---:|---:|---:|---:|---:|---|

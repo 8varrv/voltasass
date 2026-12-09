@@ -679,32 +679,121 @@ pub(crate) fn gdn_conv4_with_output(tape: bool) -> Kernel {
             for tap in 0..3 {
                 write(c, 14, 33 + tap, i32::from(tap) * 32768);
             }
-            c.op(mov(5, 6));
-            sigmoid(c, 5);
-            c.op(fmul(6, 6, 5));
-            c.op(mov32i(2, 32));
-            c.op(isetp_u32(0, Compare::Ge, 1, 2));
-            skip_if_p0(c, |c| {
-                // Reproduce the original lane's four strided FMAs before
-                // its butterfly. All four warps compute the same lane sums.
-                index(c, 3, 0, 4, RZ);
-                c.store(sts(3, 6, Width::B32, 0));
-                c.op(bar_sync());
-                c.result(s2r(3, Special::LaneId));
-                index(c, 3, 3, 4, RZ);
-                c.op(mov(7, RZ));
-                for tap in 0..4 {
-                    c.result(lds(4, 3, Width::B32, tap * 128));
-                    c.op(ffma(7, 4, 4, 7));
-                }
-                sum(c, 7);
-                imm(c, 8, 1.);
-                imm(c, 9, 1e-6);
-                c.op(ffma(7, 7, 8, 9));
-                c.result(mufu(7, 7, Mufu::Rsq));
-                c.op(fmul(6, 6, 7));
-            });
+            gdn_conv4_activate(c);
             write(c, if tape { 24 } else { 10 }, 6, 0);
+        },
+    )
+}
+
+// R6 holds a convolved channel. Keep the scalar filter's exact SiLU and
+// four-stripe FP32 L2 reduction order in both scalar and sequence images.
+fn gdn_conv4_activate(c: &mut Code) {
+    c.op(mov(5, 6));
+    sigmoid(c, 5);
+    c.op(fmul(6, 6, 5));
+    c.op(mov32i(2, 32));
+    c.op(isetp_u32(0, Compare::Ge, 1, 2));
+    skip_if_p0(c, |c| {
+        index(c, 3, 0, 4, RZ);
+        c.store(sts(3, 6, Width::B32, 0));
+        c.op(bar_sync());
+        c.result(s2r(3, Special::LaneId));
+        index(c, 3, 3, 4, RZ);
+        c.op(mov(7, RZ));
+        for tap in 0..4 {
+            c.result(lds(4, 3, Width::B32, tap * 128));
+            c.op(ffma(7, 4, 4, 7));
+        }
+        sum(c, 7);
+        imm(c, 8, 1.);
+        imm(c, 9, 1e-6);
+        c.op(ffma(7, 7, 8, 9));
+        c.result(mufu(7, 7, Mufu::Rsq));
+        c.op(fmul(6, 6, 7));
+    });
+}
+
+/// Filter all verifier rows and save the post-token-0 convolution history in
+/// one launch. The recurrent GDN state is owned by gdn_steps_commit1/settle.
+/// Row pitches are raw=12288, beta/gates=64, filtered=8192 FP32 words.
+pub(crate) fn gdn_conv4_sequence(m: usize) -> Kernel {
+    assert!((2..=5).contains(&m));
+    kernel_with_shared(
+        &format!("qwen4_gdn_conv4_tape_{m}"),
+        &[
+            "qkvz",
+            "weights",
+            "history",
+            "beta_alpha",
+            "a",
+            "bias",
+            "gates",
+            "filtered",
+            "before_conv",
+        ],
+        65,
+        128,
+        512,
+        |c| {
+            c.op(mov32i(2, 64));
+            c.op(isetp_u32(0, Compare::Lt, 1, 2));
+            skip_if_p0(c, |c| {
+                // The 65th CTA computes gates. Preserve the two row bases
+                // outside emit_gdn_gates' R10..R17 argument registers.
+                c.op(mov32i(2, 32));
+                c.op(isetp_u32(0, Compare::Ge, 0, 2));
+                c.op(exit().pred(0, false));
+                for (dst, src) in [(24, 16), (25, 17), (26, 22), (27, 23)] {
+                    c.op(mov(dst, src));
+                }
+                for j in 0..m {
+                    for (dst, src) in [(10, 24), (12, 18), (14, 20), (16, 26)] {
+                        c.op(mov(dst, src));
+                        c.op(mov(dst + 1, src + 1));
+                    }
+                    c.op(mov32i(3, j as u32));
+                    advance(c, 10, 3, 64 * 4);
+                    advance(c, 16, 3, 64 * 4);
+                    emit_gdn_gates(c);
+                }
+                c.op(exit());
+            });
+            index(c, 3, 1, 128, 0);
+            for p in [10, 14, 24, 26] {
+                advance(c, p, 3, 4);
+            }
+            advance(c, 12, 3, 16);
+            c.result(ldg(28, 12, Width::B128, Scope::Sys));
+            for tap in 0..3 {
+                read(c, 32 + tap, 14, i32::from(tap) * 32768);
+            }
+            for j in 0..m {
+                read(c, 35, 10, (j * 12288 * 4) as i32);
+                c.op(mov(6, RZ));
+                for tap in 0..4 {
+                    c.op(ffma(6, 32 + tap, 28 + tap, 6));
+                }
+                if j == 0 {
+                    for tap in 0..3 {
+                        write(c, 26, 33 + tap, i32::from(tap) * 32768);
+                    }
+                }
+                gdn_conv4_activate(c);
+                write(c, 24, 6, (j * 8192 * 4) as i32);
+                if j + 1 < m {
+                    // Each lane owns its history; no candidate reads a
+                    // different CTA's in-flight history or snapshot.
+                    for tap in 0..3 {
+                        c.op(mov(32 + tap, 33 + tap));
+                    }
+                    // Every warp must finish reading this row's shared L2
+                    // inputs before any warp writes the next row's inputs.
+                    c.op(bar_sync());
+                }
+            }
+            for tap in 0..3 {
+                write(c, 14, 33 + tap, i32::from(tap) * 32768);
+            }
         },
     )
 }
