@@ -199,9 +199,18 @@ pub enum ContentPart {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageToolCall {
+    pub id: Option<String>,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MultimodalMessage {
     pub role: String,
     pub parts: Vec<ContentPart>,
+    pub tool_calls: Vec<MessageToolCall>,
+    pub tool_call_id: Option<String>,
 }
 
 impl MultimodalMessage {
@@ -234,9 +243,54 @@ pub fn parse_multimodal_messages(messages_json: &Json) -> Result<Vec<MultimodalM
         if role.is_empty() {
             return Err(VlmApiError::InvalidMessage("empty role".into()));
         }
-        let content = obj
-            .get("content")
-            .ok_or_else(|| VlmApiError::InvalidMessage("missing content".into()))?;
+        let mut tool_calls = Vec::new();
+        if let Some(tc_val) = obj.get("tool_calls").filter(|v| !matches!(v, Json::Null)) {
+            let tc_arr = tc_val
+                .array()
+                .map_err(|_| VlmApiError::InvalidMessage("tool_calls must be array".into()))?;
+            for tc in tc_arr {
+                let tc_obj = tc
+                    .object()
+                    .map_err(|_| VlmApiError::InvalidMessage("tool_call must be object".into()))?;
+                let id = tc_obj
+                    .get("id")
+                    .and_then(|v| v.text().ok())
+                    .map(str::to_owned);
+                let func_obj = match tc_obj.get("function") {
+                    Some(f) => f.object().map_err(|_| {
+                        VlmApiError::InvalidMessage("tool_call.function must be object".into())
+                    })?,
+                    None => tc_obj,
+                };
+                let name = func_obj
+                    .get("name")
+                    .ok_or_else(|| {
+                        VlmApiError::InvalidMessage("tool_call missing function.name".into())
+                    })?
+                    .text()
+                    .map_err(|e| VlmApiError::InvalidMessage(e.into()))?
+                    .to_owned();
+                let arguments = match func_obj.get("arguments") {
+                    None | Some(Json::Null) => "{}".to_owned(),
+                    Some(Json::String(s)) => s.clone(),
+                    Some(other) => other.to_json_string(),
+                };
+                tool_calls.push(MessageToolCall {
+                    id,
+                    name,
+                    arguments,
+                });
+            }
+        }
+        let tool_call_id = obj
+            .get("tool_call_id")
+            .and_then(|v| v.text().ok())
+            .map(str::to_owned);
+        let content = match obj.get("content") {
+            Some(v) => v,
+            None if !tool_calls.is_empty() || role == "assistant" => &Json::Null,
+            None => return Err(VlmApiError::InvalidMessage("missing content".into())),
+        };
         let parts = match content {
             Json::String(s) => vec![ContentPart::Text(s.clone())],
             Json::Null => Vec::new(),
@@ -313,7 +367,12 @@ pub fn parse_multimodal_messages(messages_json: &Json) -> Result<Vec<MultimodalM
                 ));
             }
         };
-        out.push(MultimodalMessage { role, parts });
+        out.push(MultimodalMessage {
+            role,
+            parts,
+            tool_calls,
+            tool_call_id,
+        });
     }
     Ok(out)
 }

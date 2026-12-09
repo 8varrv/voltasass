@@ -768,18 +768,44 @@ impl Completion {
                     .map(|m| (m.role, m.content))
                     .collect()
             } else {
-                mm_msgs
-                    .into_iter()
-                    .map(|m| {
-                        let mut text = String::new();
-                        for part in m.parts {
-                            if let ContentPart::Text(s) = part {
-                                text.push_str(&s);
-                            }
+                let mut text_msgs: Vec<(String, String)> = Vec::with_capacity(mm_msgs.len());
+                for m in mm_msgs {
+                    let mut text = String::new();
+                    for part in m.parts {
+                        if let ContentPart::Text(s) = part {
+                            text.push_str(&s);
                         }
-                        (m.role, text)
-                    })
-                    .collect()
+                    }
+                    if m.role == "assistant" && !m.tool_calls.is_empty() {
+                        for tc in &m.tool_calls {
+                            if !text.is_empty() && !text.ends_with('\n') {
+                                text.push('\n');
+                            }
+                            let args_raw = tc.arguments.trim();
+                            let args_json = if args_raw.is_empty() { "{}" } else { args_raw };
+                            text.push_str(&format!(
+                                "<tool_call>\n{{\"name\": {}, \"arguments\": {}}}\n</tool_call>",
+                                quote(&tc.name),
+                                args_json
+                            ));
+                        }
+                    }
+                    if m.role == "tool" {
+                        let wrapped = format!("<tool_response>\n{text}\n</tool_response>");
+                        if let Some(prev) = text_msgs
+                            .last_mut()
+                            .filter(|(r, c)| r == "user" && c.starts_with("<tool_response>\n"))
+                        {
+                            prev.1.push('\n');
+                            prev.1.push_str(&wrapped);
+                        } else {
+                            text_msgs.push(("user".to_owned(), wrapped));
+                        }
+                    } else {
+                        text_msgs.push((m.role, text));
+                    }
+                }
+                text_msgs
             };
             let messages: Vec<ChatMessage<'_>> = owned_text_msgs
                 .iter()
@@ -1106,20 +1132,31 @@ impl ChatOutputParser {
             let rest = &self.pending[pos..];
             let hit = if self.channel == Channel::Tool {
                 let (tag, to) = tags[0];
-                let mut found = None;
-                for (i, b) in rest.bytes().enumerate() {
-                    if self.escaped {
-                        self.escaped = false;
-                    } else if self.in_string && b == b'\\' {
-                        self.escaped = true;
-                    } else if b == b'"' {
-                        self.in_string = !self.in_string;
-                    } else if !self.in_string && b == b'<' && rest[i..].starts_with(tag) {
-                        found = Some((i, tag, to));
-                        break;
+                let first_non_ws = self
+                    .tool_payload
+                    .bytes()
+                    .chain(rest.bytes())
+                    .find(|b| !b.is_ascii_whitespace());
+                if first_non_ws == Some(b'<') {
+                    // Qwen3.5/3.8 XML `<function=...><parameter=...>` format: quotes inside
+                    // parameter bodies are literal text, not JSON string delimiters.
+                    rest.find(tag).map(|i| (i, tag, to))
+                } else {
+                    let mut found = None;
+                    for (i, b) in rest.bytes().enumerate() {
+                        if self.escaped {
+                            self.escaped = false;
+                        } else if self.in_string && b == b'\\' {
+                            self.escaped = true;
+                        } else if b == b'"' {
+                            self.in_string = !self.in_string;
+                        } else if !self.in_string && b == b'<' && rest[i..].starts_with(tag) {
+                            found = Some((i, tag, to));
+                            break;
+                        }
                     }
+                    found
                 }
-                found
             } else {
                 tags.iter()
                     .filter_map(|&(tag, to)| rest.find(tag).map(|n| (n, tag, to)))
@@ -1161,6 +1198,8 @@ impl ChatOutputParser {
             pos += cut;
             let Some((_, tag, to)) = hit else { break };
             if self.channel == Channel::Tool {
+                self.in_string = false;
+                self.escaped = false;
                 let payload = std::mem::take(&mut self.tool_payload);
                 if let Some(call) = parse_tool_payload(&payload, &mut self.next_tool_id) {
                     if !emit(ParsedEvent::ToolCall(call)) {
@@ -1193,33 +1232,83 @@ impl ChatOutputParser {
     }
 }
 
-fn parse_tool_payload(payload: &str, next_id: &mut usize) -> Option<ParsedToolCall> {
-    let JsonValue::Object(mut object) =
-        voltasass_engine::structured::parse_json(payload.trim()).ok()?
-    else {
+fn parse_xml_tool_payload(payload: &str, next_id: &mut usize) -> Option<ParsedToolCall> {
+    let trimmed = payload.trim();
+    let rest = trimmed.strip_prefix("<function=")?;
+    let name_end = rest.find('>')?;
+    let name = rest[..name_end].trim();
+    if name.is_empty() {
         return None;
+    }
+    let body = &rest[name_end + 1..];
+    let body = match body.rfind("</function>") {
+        Some(end) => &body[..end],
+        None => body,
     };
-    let JsonValue::String(name) = object.remove("name")? else {
-        return None;
-    };
-    let id = match object.remove("id") {
-        Some(JsonValue::String(id)) if !id.is_empty() => id,
-        _ => {
-            let id = format!("call_{next_id}");
-            *next_id += 1;
-            id
-        }
-    };
-    let arguments_json = match object.remove("arguments") {
-        Some(JsonValue::String(s)) => s,
-        Some(value) => value.to_json_string(),
-        None => "{}".into(),
-    };
+    let mut args = std::collections::BTreeMap::new();
+    let mut cursor = body;
+    while let Some(p_start) = cursor.find("<parameter=") {
+        let after_eq = &cursor[p_start + "<parameter=".len()..];
+        let key_end = after_eq.find('>')?;
+        let key = after_eq[..key_end].trim().to_owned();
+        let val_start = &after_eq[key_end + 1..];
+        let val_end = val_start.find("</parameter>")?;
+        let mut raw_val = &val_start[..val_end];
+        raw_val = raw_val
+            .strip_prefix("\r\n")
+            .or_else(|| raw_val.strip_prefix('\n'))
+            .unwrap_or(raw_val);
+        raw_val = raw_val
+            .strip_suffix("\r\n")
+            .or_else(|| raw_val.strip_suffix('\n'))
+            .unwrap_or(raw_val);
+        let jval = match voltasass_engine::structured::parse_json(raw_val.trim()) {
+            Ok(
+                v @ (JsonValue::Bool(_)
+                | JsonValue::Null
+                | JsonValue::Integer(_)
+                | JsonValue::Number(_)),
+            ) if !raw_val.contains('\n') => v,
+            _ => JsonValue::String(raw_val.to_owned()),
+        };
+        args.insert(key, jval);
+        cursor = &val_start[val_end + "</parameter>".len()..];
+    }
+    let id = format!("call_{next_id}");
+    *next_id += 1;
     Some(ParsedToolCall {
         id,
-        name,
-        arguments_json,
+        name: name.to_owned(),
+        arguments_json: JsonValue::Object(args).to_json_string(),
     })
+}
+
+fn parse_tool_payload(payload: &str, next_id: &mut usize) -> Option<ParsedToolCall> {
+    if let Ok(JsonValue::Object(mut object)) =
+        voltasass_engine::structured::parse_json(payload.trim())
+    {
+        if let Some(JsonValue::String(name)) = object.remove("name") {
+            let id = match object.remove("id") {
+                Some(JsonValue::String(id)) if !id.is_empty() => id,
+                _ => {
+                    let id = format!("call_{next_id}");
+                    *next_id += 1;
+                    id
+                }
+            };
+            let arguments_json = match object.remove("arguments") {
+                Some(JsonValue::String(s)) => s,
+                Some(value) => value.to_json_string(),
+                None => "{}".into(),
+            };
+            return Some(ParsedToolCall {
+                id,
+                name,
+                arguments_json,
+            });
+        }
+    }
+    parse_xml_tool_payload(payload, next_id)
 }
 
 #[derive(Default)]
@@ -2352,5 +2441,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn multiturn_tool_calls_and_xml_tool_parser() {
+        let req = r#"{
+            "model": "qwen3.8",
+            "messages": [
+                {"role": "user", "content": "fix bug"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_0", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\"}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_0", "content": "fn f() -> i32 { 1 }"}
+            ],
+            "tools": [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}]
+        }"#;
+        let parsed = Completion::parse(req, true, ModelType::Qwen3).unwrap();
+        assert!(parsed.prompt.contains("<tool_call>"));
+        assert!(parsed.prompt.contains("\"read_file\""));
+        assert!(parsed.prompt.contains("<tool_response>\nfn f() -> i32 { 1 }\n</tool_response>"));
+
+        let mut parser = ChatOutputParser::default();
+        let mut calls = Vec::new();
+        let xml_reply = "<tool_call>\n<function=write_file>\n<parameter=path>\nsrc/lib.rs\n</parameter>\n<parameter=content>\npub fn hi() -> &'static str { \"hello\" }\n</parameter>\n<parameter=line>\n42\n</parameter>\n</function>\n</tool_call>";
+        for chunk in xml_reply.as_bytes().chunks(3) {
+            assert!(parser.push(std::str::from_utf8(chunk).unwrap(), |ev| {
+                if let ParsedEvent::ToolCall(c) = ev {
+                    calls.push(c);
+                }
+                true
+            }));
+        }
+        assert!(parser.finish(|_| true));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "write_file");
+        let args = parse(&calls[0].arguments_json).unwrap();
+        let obj = args.object().unwrap();
+        assert_eq!(obj["path"].text().unwrap(), "src/lib.rs");
+        assert_eq!(
+            obj["content"].text().unwrap(),
+            "pub fn hi() -> &'static str { \"hello\" }"
+        );
+        assert_eq!(obj["line"].number().unwrap(), "42");
     }
 }
