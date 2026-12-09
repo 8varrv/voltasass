@@ -168,42 +168,65 @@ fn divmod(c: &mut Code, dividend: u8, divisor: u8, quotient: u8, rem: u8) {
 /// array of 1040-byte records. For the D=256 merge, pass workspace+1024,
 /// workspace+1028 and workspace as m_partial, l_partial and o_partial.
 pub fn build_gqa_decode_splitkv_d256_devlen_stage1_cubin() -> (KernelManifest, Vec<u8>) {
-    build_d256_devlen(None)
+    build_d256_devlen(None, false)
 }
 
-fn build_d256_devlen(fixed_splits: Option<u32>) -> (KernelManifest, Vec<u8>) {
+fn build_d256_devlen(fixed_splits: Option<u32>, batched: bool) -> (KernelManifest, Vec<u8>) {
     use KernelParam as P;
+    let mut params = vec![
+        P::ptr("q"),
+        P::ptr("k"),
+        P::ptr("v"),
+        P::ptr("m_partial"),
+        P::ptr("l_partial"),
+        P::ptr("o_partial"),
+        P::ptr("dev_seq_len"),
+        P::u32("hq"),
+        P::u32("hkv"),
+        P::u32("capacity"),
+        P::u32("num_splits"),
+        P::f32("scale"),
+    ];
+    if batched {
+        params.push(P::u32("q_stride_bytes"));
+        params.push(P::u32("devlen_stride_bytes"));
+    }
     let m = manifest(
-        if fixed_splits.is_some() {
+        if batched {
+            "gqa_decode_splitkv_d256_devlen_stage1_batched"
+        } else if fixed_splits.is_some() {
             "gqa_decode_splitkv_d256_g6_pow2_stage1"
         } else {
             "gqa_decode_splitkv_d256_devlen_stage1"
         },
-        vec![
-            P::ptr("q"),
-            P::ptr("k"),
-            P::ptr("v"),
-            P::ptr("m_partial"),
-            P::ptr("l_partial"),
-            P::ptr("o_partial"),
-            P::ptr("dev_seq_len"),
-            P::u32("hq"),
-            P::u32("hkv"),
-            P::u32("capacity"),
-            P::u32("num_splits"),
-            P::f32("scale"),
-        ],
+        params,
         78,
     );
     let mut c = Code::default();
-    load_args(&mut c, &m, &[16, 18, 20, 24, 44, 22, 32, 34, 35, 4, 6, 7]);
+    if batched {
+        load_args(
+            &mut c,
+            &m,
+            &[16, 18, 20, 24, 44, 22, 32, 34, 35, 4, 6, 7, 38, 39],
+        );
+        c.result(s2r(11, Special::CtaidZ));
+        c.op(imad_wide(16, 11, 38, 16));
+        c.op(imad_wide(32, 11, 39, 32));
+    } else {
+        load_args(&mut c, &m, &[16, 18, 20, 24, 44, 22, 32, 34, 35, 4, 6, 7]);
+    }
     c.result(ldg(36, 32, Width::B32, Scope::Sys));
     c.result(s2r(0, Special::LaneId));
     c.result(s2r(2, Special::CtaidX));
     let mut y = s2r(9, Special::CtaidX);
     y.hi += 1 << 8;
     c.result(y);
-    c.op(imad(11, 2, 6, 9));
+    if batched {
+        c.op(imad(11, 11, 34, 2));
+        c.op(imad(11, 11, 6, 9));
+    } else {
+        c.op(imad(11, 2, 6, 9));
+    }
     c.op(mov32i(12, 1040));
     for p in [22, 24, 44] {
         c.op(imad_wide(p, 11, 12, p));
@@ -241,7 +264,7 @@ fn build_d256_devlen(fixed_splits: Option<u32>) -> (KernelManifest, Vec<u8>) {
 /// D=128, one warp per query head, merging `splits >= 1` workspace records
 /// in ascending order. Output/LSE layouts match the unsplit kernel.
 pub fn build_gqa_decode_splitkv_merge_f32_cubin() -> (KernelManifest, Vec<u8>) {
-    build_splitkv_merge_f32(false, 128, false)
+    build_splitkv_merge_f32(false, 128, false, false)
 }
 
 /// Device-position Stage 2 merge for CUDA Graph integration (D=128).
@@ -249,15 +272,20 @@ pub fn build_gqa_decode_splitkv_merge_f32_cubin() -> (KernelManifest, Vec<u8>) {
 /// workspace records `0..splits` for each query head.
 /// ABI: `(workspace, out, lse, pos_dev)` — all 64-bit device pointers.
 pub fn build_gqa_decode_splitkv_merge_devpos_f32_cubin() -> (KernelManifest, Vec<u8>) {
-    build_splitkv_merge_f32(true, 128, false)
+    build_splitkv_merge_f32(true, 128, false, false)
 }
 
 /// D=256 deterministic stage 2. Uses the same ABI as the D=128 merge.
 pub fn build_gqa_decode_splitkv_d256_merge_cubin() -> (KernelManifest, Vec<u8>) {
-    build_splitkv_merge_f32(false, 256, false)
+    build_splitkv_merge_f32(false, 256, false, false)
 }
 
-fn build_splitkv_merge_f32(devpos: bool, dim: u32, gated: bool) -> (KernelManifest, Vec<u8>) {
+fn build_splitkv_merge_f32(
+    devpos: bool,
+    dim: u32,
+    gated: bool,
+    batched: bool,
+) -> (KernelManifest, Vec<u8>) {
     use KernelParam as P;
     let mut params = vec![
         P::ptr("workspace"),
@@ -272,8 +300,19 @@ fn build_splitkv_merge_f32(devpos: bool, dim: u32, gated: bool) -> (KernelManife
     if gated {
         params.push(P::ptr("q_gate"));
     }
-    let m = manifest(
+    if batched {
+        params.push(P::u32("hq"));
+        params.push(P::u32("out_stride_bytes"));
         if gated {
+            params.push(P::u32("gate_stride_bytes"));
+        }
+    }
+    let m = manifest(
+        if batched && gated {
+            "gqa_decode_splitkv_d256_merge_qgate_batched"
+        } else if batched {
+            "gqa_decode_splitkv_d256_merge_batched"
+        } else if gated {
             "gqa_decode_splitkv_d256_merge_qgate"
         } else if dim == 256 {
             "gqa_decode_splitkv_d256_merge"
@@ -292,6 +331,21 @@ fn build_splitkv_merge_f32(devpos: bool, dim: u32, gated: bool) -> (KernelManife
         c.op(iadd_imm(3, 3, KV_PAGE_TOKENS as i32)); // R3 = pos + 128
         c.op(mov32i(9, 7));
         c.op(shf_r_hi(3, RZ, 9, 3)); // R3 = splits = (pos + 128) >> 7
+    } else if batched && gated {
+        load_args(&mut c, &m, &[16, 22, 24, 3, 14, 9, 10, 11]);
+        c.result(s2r(8, Special::CtaidZ));
+        c.op(imad_wide(22, 8, 10, 22));
+        c.op(imad_wide(14, 8, 11, 14));
+        c.op(mov32i(10, 4));
+        c.op(imad(10, 9, 10, RZ));
+        c.op(imad_wide(24, 8, 10, 24));
+    } else if batched {
+        load_args(&mut c, &m, &[16, 22, 24, 3, 9, 10]);
+        c.result(s2r(8, Special::CtaidZ));
+        c.op(imad_wide(22, 8, 10, 22));
+        c.op(mov32i(10, 4));
+        c.op(imad(10, 9, 10, RZ));
+        c.op(imad_wide(24, 8, 10, 24));
     } else if gated {
         load_args(&mut c, &m, &[16, 22, 24, 3, 14]);
     } else {
@@ -301,7 +355,12 @@ fn build_splitkv_merge_f32(devpos: bool, dim: u32, gated: bool) -> (KernelManife
     c.result(s2r(2, Special::CtaidX));
     c.op(mov32i(12, dim * 4 + 16));
     c.op(mov32i(13, 1));
-    c.op(imad(8, 2, 3, RZ));
+    if batched {
+        c.op(imad(8, 8, 9, 2));
+        c.op(imad(8, 8, 3, RZ));
+    } else {
+        c.op(imad(8, 2, 3, RZ));
+    }
     c.op(imad_wide(16, 8, 12, 16));
     c.op(mov32i(9, dim * 4));
     c.op(imad_wide(18, 13, 9, 16)); // scalar pair
@@ -550,7 +609,7 @@ impl SplitKvDecode {
             |(m, bin): (KernelManifest, Vec<u8>)| ctx.load_cubin(&bin)?.get_function(&m.name);
         Ok(Self {
             stage1: load(build())?,
-            merge: load(build_splitkv_merge_f32(false, head_dim, gated))?,
+            merge: load(build_splitkv_merge_f32(false, head_dim, gated, false))?,
             work: ctx.alloc(bytes)?,
             hq,
             group: hq / hkv,
@@ -675,6 +734,7 @@ impl SplitKvD256Runner {
 /// allocates the workspace and loads both kernels before stream capture.
 pub struct SplitKvD256DevLenRunner {
     inner: SplitKvDecode,
+    batched: Option<(CudaFunction, CudaFunction, DeviceBuffer, u32)>,
     gated: bool,
     hkv: u32,
     fixed_splits: bool,
@@ -688,7 +748,7 @@ impl SplitKvD256DevLenRunner {
         capacity: u32,
         max_splits: u32,
     ) -> Result<Self, RuntimeError> {
-        Self::prepare(ctx, hq, hkv, capacity, max_splits, false, false)
+        Self::prepare(ctx, hq, hkv, capacity, max_splits, false, false, 0)
     }
 
     /// Construct a runner that multiplies the normalized merge result by sigmoid(gate).
@@ -699,7 +759,20 @@ impl SplitKvD256DevLenRunner {
         capacity: u32,
         max_splits: u32,
     ) -> Result<Self, RuntimeError> {
-        Self::prepare(ctx, hq, hkv, capacity, max_splits, true, false)
+        Self::prepare(ctx, hq, hkv, capacity, max_splits, true, false, 0)
+    }
+
+    /// Construct a Q-gated runner with batched (`grid.z = m <= max_batch`) Stage 1 + Stage 2
+    /// kernels sharing the K/V cache in L2 across all `m` verify candidates.
+    pub fn new_qgated_batched(
+        ctx: &CudaContext,
+        hq: u32,
+        hkv: u32,
+        capacity: u32,
+        max_splits: u32,
+        max_batch: u32,
+    ) -> Result<Self, RuntimeError> {
+        Self::prepare(ctx, hq, hkv, capacity, max_splits, true, false, max_batch)
     }
 
     /// Build a 24-query, 4-KV-head runner with a compile-time split count.
@@ -714,9 +787,10 @@ impl SplitKvD256DevLenRunner {
                 "expected 2 to 32 power-of-two splits",
             ));
         }
-        Self::prepare(ctx, 24, 4, capacity, splits, gated, true)
+        Self::prepare(ctx, 24, 4, capacity, splits, gated, true, 0)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare(
         ctx: &CudaContext,
         hq: u32,
@@ -725,6 +799,7 @@ impl SplitKvD256DevLenRunner {
         max_splits: u32,
         gated: bool,
         fixed_splits: bool,
+        max_batch: u32,
     ) -> Result<Self, RuntimeError> {
         let inner = SplitKvDecode::prepare(
             ctx,
@@ -736,10 +811,25 @@ impl SplitKvD256DevLenRunner {
             32,
             256,
             gated,
-            || build_d256_devlen(fixed_splits.then_some(max_splits)),
+            || build_d256_devlen(fixed_splits.then_some(max_splits), false),
         )?;
+        let batched = if max_batch > 1 && !fixed_splits {
+            let load =
+                |(m, bin): (KernelManifest, Vec<u8>)| ctx.load_cubin(&bin)?.get_function(&m.name);
+            let s1 = load(build_d256_devlen(None, true))?;
+            let mg = load(build_splitkv_merge_f32(false, 256, gated, true))?;
+            let bytes = (max_batch as usize)
+                .checked_mul(hq as usize)
+                .and_then(|n| n.checked_mul(max_splits as usize))
+                .and_then(|n| n.checked_mul(1040))
+                .ok_or(RuntimeError::InvalidArg("batched workspace too large"))?;
+            Some((s1, mg, ctx.alloc(bytes)?, max_batch))
+        } else {
+            None
+        };
         Ok(Self {
             inner,
+            batched,
             hkv,
             gated,
             fixed_splits,
@@ -844,6 +934,100 @@ impl SplitKvD256DevLenRunner {
                     arg(&mut scale),
                 ],
             )
+        }
+    }
+
+    /// Enqueue batched Stage 1 (`grid=[hq, num_splits, batch]`) + Stage 2 (`grid=[hq, 1, batch]`)
+    /// sharing K/V in L2 across `batch` verify candidates with per-candidate `dev_seq_len`.
+    /// # Safety
+    /// Same buffer/alignment/lifetime contract as [`Self::launch_with_gate`], with contiguous
+    /// per-candidate byte strides for `q`, `out`, `dev_seq_len`, and `gate` (`lse` uses `hq * 4`).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_with_gate_batched(
+        &self,
+        stream: &CudaStream,
+        batch: u32,
+        mut q: u64,
+        mut q_stride_bytes: u32,
+        mut k: u64,
+        mut v: u64,
+        mut out: u64,
+        mut out_stride_bytes: u32,
+        mut lse: u64,
+        mut dev_seq_len: u64,
+        mut devlen_stride_bytes: u32,
+        mut num_splits: u32,
+        mut scale: f32,
+        gate: Option<(u64, u32)>,
+    ) -> Result<(), RuntimeError> {
+        if self.gated != gate.is_some() {
+            return Err(RuntimeError::InvalidArg(
+                "merge kernel and gate argument disagree",
+            ));
+        }
+        let Some((ref s1, ref mg, ref work_buf, max_batch)) = self.batched else {
+            return Err(RuntimeError::InvalidArg(
+                "runner was not constructed with batched support",
+            ));
+        };
+        let r = &self.inner;
+        if !(1..=max_batch).contains(&batch) || !(1..=r.splits).contains(&num_splits) {
+            return Err(RuntimeError::InvalidArg(
+                "batch or split count out of workspace bounds",
+            ));
+        }
+        let mut o = work_buf.device_ptr();
+        let mut m = o + 1024;
+        let mut l = m + 4;
+        let (mut hq, mut hkv, mut capacity) = (r.hq, self.hkv, r.seq_len);
+        let mut s1_args = [
+            arg(&mut q),
+            arg(&mut k),
+            arg(&mut v),
+            arg(&mut m),
+            arg(&mut l),
+            arg(&mut o),
+            arg(&mut dev_seq_len),
+            arg(&mut hq),
+            arg(&mut hkv),
+            arg(&mut capacity),
+            arg(&mut num_splits),
+            arg(&mut scale),
+            arg(&mut q_stride_bytes),
+            arg(&mut devlen_stride_bytes),
+        ];
+        unsafe {
+            s1.launch(
+                [r.hq, num_splits, batch],
+                [32, 1, 1],
+                0,
+                stream.as_raw(),
+                &mut s1_args,
+            )?;
+            let mut work = work_buf.device_ptr();
+            if let Some((mut g_ptr, mut g_stride)) = gate {
+                let mut mg_args = [
+                    arg(&mut work),
+                    arg(&mut out),
+                    arg(&mut lse),
+                    arg(&mut num_splits),
+                    arg(&mut g_ptr),
+                    arg(&mut hq),
+                    arg(&mut out_stride_bytes),
+                    arg(&mut g_stride),
+                ];
+                mg.launch([r.hq, 1, batch], [32, 1, 1], 0, stream.as_raw(), &mut mg_args)
+            } else {
+                let mut mg_args = [
+                    arg(&mut work),
+                    arg(&mut out),
+                    arg(&mut lse),
+                    arg(&mut num_splits),
+                    arg(&mut hq),
+                    arg(&mut out_stride_bytes),
+                ];
+                mg.launch([r.hq, 1, batch], [32, 1, 1], 0, stream.as_raw(), &mut mg_args)
+            }
         }
     }
 }

@@ -301,7 +301,10 @@ pub(crate) fn build_k32(
     scatter_weights: bool,
     normal_eviction: bool,
 ) -> (KernelManifest, Vec<u8>) {
-    assert!((matches!(warps, 4 | 8 | 16) && matches!(sub_k, 1 | 2)) || (warps, sub_k) == (4, 4));
+    assert!(
+        (matches!(warps, 1 | 2 | 4 | 8 | 16) && matches!(sub_k, 1 | 2))
+            || (warps, sub_k) == (4, 4)
+    );
     build(
         Some((warps, 8)),
         1,

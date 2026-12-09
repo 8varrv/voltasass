@@ -68,7 +68,7 @@ pub fn build_w4a16_qpn_k32_n8_cubin(
     build_k32_variant(4, 4, output, true, normal_eviction)
 }
 
-fn build_k32_variant(
+pub(crate) fn build_k32_variant(
     warps: u32,
     sub_k: u32,
     output: K32Output,

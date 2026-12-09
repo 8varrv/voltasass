@@ -1,4 +1,4 @@
-//! Short-context, single-sequence Qwen4 decoder. All captured addresses are stable.
+﻿//! Short-context, single-sequence Qwen4 decoder. All captured addresses are stable.
 use super::*;
 use crate::{ngram_propose, SpeculativeMethod};
 use crate::{
@@ -13,8 +13,10 @@ use std::{
 };
 use voltasass_kernels_attn::SplitKvD256DevLenRunner;
 use voltasass_kernels_gemm::{
-    build_moe_k32_n8_indexed_cubin, build_moe_softmax_topk_f32_cubin,
-    build_qwen4_router_shared_gate_cubin, build_w4a16_qpn_k32_shape_variant, K32Output,
+    build_moe_k32_indexed_cubin, build_moe_k32_n8_indexed_cubin,
+    build_moe_k32_sorted_indexed_cubin, build_moe_sort_pairs_cubin,
+    build_moe_softmax_topk_f32_cubin, build_qwen4_router_shared_gate_cubin,
+    build_w4a16_qpn_k32_shape_variant, K32Output,
 };
 use voltasass_toolchain::{cubin::emit_cubin, isa::*};
 #[cfg(test)]
@@ -135,6 +137,7 @@ scratch! {
     gates: 64,
     params: 64,
     ids: 8,
+    sorted_pairs: 8,
     weights: 8,
     mid: 8 * 512,
     partials: 8 * H,
@@ -213,6 +216,9 @@ struct Kernels {
     router_logits: CudaFunction,
     router_topk: CudaFunction,
     candidate_experts: [CudaFunction; 4],
+    sort_pairs: [CudaFunction; 4],
+    sorted_gate: CudaFunction,
+    sorted_down: CudaFunction,
     paired: CudaFunction,
     down: CudaFunction,
     zero: CudaFunction,
@@ -315,6 +321,7 @@ impl Qwen4PrefillWorkspace {
             gates: self.gates.device_ptr() + (j * 64 * 4) as u64,
             params: self.params.device_ptr() + (j * 64 * 4) as u64,
             ids: self.ids.device_ptr() + (j * 8 * 4) as u64,
+            sorted_pairs: 0,
             weights: self.weights.device_ptr() + (j * 8 * 4) as u64,
             mid: self.mid.device_ptr() + (j * 8 * 512 * 4) as u64,
             partials: self.partials.device_ptr() + (j * 8 * H * 4) as u64,
@@ -654,18 +661,26 @@ impl Qwen4Model {
                     &[(2, 256), (6, 8), (8, 8)],
                 ))?,
                 load(ops::candidate_grid(
-                    build_moe_k32_n8_indexed_cubin(true),
+                    build_moe_k32_indexed_cubin(4, 2, true, false),
                     &[2, 4, 6, 19, 20, 24, 21, 8, 10],
                     &[(2, 2048), (6, 4096), (8, 8)],
                 ))?,
                 load(ops::candidate_grid(
-                    build_moe_k32_n8_indexed_cubin(false),
+                    build_moe_k32_indexed_cubin(2, 1, false, true),
                     &[2, 4, 6, 19, 20, 24, 21, 8, 10],
                     &[(2, 4096), (6, 16384), (8, 8)],
                 ))?,
             ],
+            sort_pairs: [
+                load(build_moe_sort_pairs_cubin(16))?,
+                load(build_moe_sort_pairs_cubin(24))?,
+                load(build_moe_sort_pairs_cubin(32))?,
+                load(build_moe_sort_pairs_cubin(40))?,
+            ],
+            sorted_gate: load(build_moe_k32_sorted_indexed_cubin(4, 2, true, true))?,
+            sorted_down: load(build_moe_k32_sorted_indexed_cubin(2, 1, false, true))?,
             paired: load(build_moe_k32_n8_indexed_cubin(true))?,
-            down: load(build_moe_k32_n8_indexed_cubin(false))?,
+            down: load(build_moe_k32_indexed_cubin(2, 1, false, true))?,
             zero: load(super::hybrid::ops::zero_state())?,
             attn: ops::qsa_attention(&ctx, capacity as u32, splits)?,
             splits,
@@ -872,14 +887,20 @@ impl Qwen4Model {
         };
         launch_grid!(self.e,router,[257,1,m as u32],128;x,p(&w["ffn_gate_inp.weight"].buffer),rlogits,p(&w["ffn_gate_inp_shexp.weight"].buffer),s.shared_gate)?;
         launch_grid!(self.e,topk,[1,1,m as u32],256;rlogits,ids,weights)?;
-        for (name, kernel, src, dst) in [
-            ("ffn_gate_exps.weight", paired, x, s.mid),
-            ("ffn_down_exps.weight", down, s.mid, s.partials),
-        ] {
-            let weight = &w[name];
-            let n = weight.rows as u32;
-            let k = weight.columns as u32;
-            launch_grid!(self.e,kernel,[4*n.div_ceil(32),8,m as u32],128;src,p(&weight.buffer),dst,n,k,n*k/2,k,ids,weight.expert_stride_bytes as u64)?;
+        let wg = &w["ffn_gate_exps.weight"];
+        let (ng, kg) = (wg.rows as u32, wg.columns as u32);
+        let wd = &w["ffn_down_exps.weight"];
+        let (nd, kd) = (wd.rows as u32, wd.columns as u32);
+        if (2..=5).contains(&m) && s.sorted_pairs != 0 {
+            let total_slots = (m * 8) as u32;
+            let sort_fn = &self.ops.sort_pairs[m - 2];
+            launch_grid!(self.e,sort_fn,[1,1,1],total_slots.next_multiple_of(32);ids,s.sorted_pairs)?;
+            launch_grid!(self.e,&self.ops.sorted_gate,[2*ng.div_ceil(32),total_slots,1],128;x,p(&wg.buffer),s.mid,ng,kg,ng*kg/2,kg,ids,wg.expert_stride_bytes as u64,s.sorted_pairs)?;
+            launch_grid!(self.e,&self.ops.sorted_down,[nd.div_ceil(32),total_slots,1],64;s.mid,p(&wd.buffer),s.partials,nd,kd,nd*kd/2,kd,ids,wd.expert_stride_bytes as u64,s.sorted_pairs)?;
+        } else {
+            let gate_sub = if m == 1 { 4u32 } else { 2u32 };
+            launch_grid!(self.e,paired,[gate_sub*ng.div_ceil(32),8,m as u32],128;x,p(&wg.buffer),s.mid,ng,kg,ng*kg/2,kg,ids,wg.expert_stride_bytes as u64)?;
+            launch_grid!(self.e,down,[nd.div_ceil(32),8,m as u32],64;s.mid,p(&wd.buffer),s.partials,nd,kd,nd*kd/2,kd,ids,wd.expert_stride_bytes as u64)?;
         }
         Ok(())
     }
@@ -1375,23 +1396,24 @@ impl Qwen4Model {
                             s.step,
                         ],
                     )?;
-                    for j in 0..m {
-                        let r = b.scratch.row(j);
-                        // All candidate K/V slots are ready. Each row supplies its own causal length.
-                        unsafe {
-                            self.ops.attn.launch_with_gate(
-                                &self.e.stream,
-                                r.q,
-                                kc.device_ptr(),
-                                vc.device_ptr(),
-                                r.mix,
-                                r.lse,
-                                r.step + 8,
-                                self.ops.splits,
-                                0.0625,
-                                Some(s.input + (j * 8192 * 4) as u64),
-                            )?;
-                        }
+                    // All candidate K/V slots are ready. Batched grid.z=m shares K/V in L2.
+                    unsafe {
+                        self.ops.attn.launch_with_gate_batched(
+                            &self.e.stream,
+                            m as u32,
+                            s.q,
+                            8192 * 4,
+                            kc.device_ptr(),
+                            vc.device_ptr(),
+                            s.mix,
+                            4096 * 4,
+                            s.lse,
+                            s.step + 8,
+                            70 * 4,
+                            self.ops.splits,
+                            0.0625,
+                            Some((s.input, 8192 * 4)),
+                        )?;
                     }
                     proj("attn_output.weight", s.mix, s.y, false)?;
                 }

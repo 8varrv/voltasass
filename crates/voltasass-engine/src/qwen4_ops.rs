@@ -1156,7 +1156,7 @@ pub fn qsa_attention(
             "Qwen4 dense attention capacity must be 1..=2048",
         ));
     }
-    SplitKvD256DevLenRunner::new_qgated(ctx, 16, 2, capacity, max_splits)
+    SplitKvD256DevLenRunner::new_qgated_batched(ctx, 16, 2, capacity, max_splits, 5)
 }
 
 #[cfg(test)]

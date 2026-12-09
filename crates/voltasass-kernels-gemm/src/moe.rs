@@ -1,5 +1,5 @@
 //! Device-side routing and indexed G128 K32 decode for a single token.
-use crate::{build_w4a16_qpn_k32_subtile_cubin, sm70_ext::shr, K32Output};
+use crate::{build_k32_variant, sm70_ext::shr, K32Output};
 use voltasass_core::{
     layout_kernel_params, sm70_hw::PARAM_CBANK_BASE, KernelManifest, KernelParam,
 };
@@ -106,13 +106,13 @@ fn dense_instructions(image: &[u8]) -> Vec<Instruction> {
         .collect()
 }
 
-fn indexed(paired: bool, sub: u32) -> Image {
+fn indexed_variant(warps: u32, sub: u32, paired: bool, normal_eviction: bool) -> Image {
     let kind = if paired {
         K32Output::Paired
     } else {
         K32Output::Store
     };
-    let (mut m, template) = build_w4a16_qpn_k32_subtile_cubin(4, sub, kind);
+    let (mut m, template) = build_k32_variant(warps, sub, kind, true, normal_eviction);
     let dense = dense_instructions(&template);
     let mut prefix = Code::default();
     let regs = [2, 4, 6, 19, 20, 24, 21];
@@ -178,11 +178,156 @@ fn indexed(paired: bool, sub: u32) -> Image {
     b.finish(m)
 }
 
+/// Configurable indexed K32 builder (`warps` in {1,2,4,8,16} for `sub_k` in {1,2},
+/// or `(4, 4)` for N8/W4). When `warps < 4` and `paired == true`, `n / 2` must be
+/// a multiple of 128. Launch `[sub_k * ceil(n/32), top_k, 1]` CTAs of `warps * 32` threads.
+pub fn build_moe_k32_indexed_cubin(
+    warps: u32,
+    sub_k: u32,
+    paired: bool,
+    normal_eviction: bool,
+) -> Image {
+    indexed_variant(warps, sub_k, paired, normal_eviction)
+}
+
+/// Parallel rank-sort of `total_slots` (`<= 64`) expert IDs into `sorted_pair[0..total_slots]`,
+/// grouping identical experts contiguously so downstream CTAs hit L2 cache across tokens.
+/// Launch `grid=[1,1,1]`, `block=[total_slots.next_multiple_of(32), 1, 1]`.
+/// ABI: `(ids*, sorted_pair*)`.
+pub fn build_moe_sort_pairs_cubin(total_slots: usize) -> Image {
+    assert!((2..=64).contains(&total_slots));
+    let threads = total_slots.next_multiple_of(32) as u32;
+    let total32 = total_slots as u32;
+    let m = manifest(
+        &format!("moe_sort_pairs_{total_slots}"),
+        vec![KernelParam::ptr("ids"), KernelParam::ptr("sorted_pair")],
+        threads,
+        24,
+        total32 * 4,
+    );
+    let mut b = Code::default();
+    b.params(&m, &[2, 4]);
+    b.read(s2r(10, Special::TidX));
+    b.op(mov32i(11, 4));
+    b.op(mov32i(12, total32));
+    b.op(mov32i(18, 64));
+    b.cmp(0, Compare::Lt, 10, 12);
+    b.op(imad_wide(6, 10, 11, 2));
+    b.read(ldg(13, 6, WORD, GPU).pred(0, false));
+    b.op(imad(14, 13, 18, 10)); // unique key = (expert_id << 6) | tid
+    b.op(imad(15, 10, 11, RZ));
+    b.store(sts(15, 14, WORD, 0).pred(0, false));
+    b.op(bar_sync());
+    b.cmp(0, Compare::Ge, 10, 12);
+    b.op(exit().pred(0, false));
+    b.op(mov32i(16, 0)); // rank = 0
+    for j in 0..total_slots {
+        b.read(lds(17, RZ, WORD, (j * 4) as i32));
+        b.cmp(1, Compare::Lt, 17, 14);
+        b.op(iadd_imm(16, 16, 1).pred(1, false));
+    }
+    b.op(imad_wide(4, 16, 11, 4));
+    b.store(stg(4, 10, WORD, GPU));
+    b.op(exit());
+    b.finish(m)
+}
+
+/// Expert-sorted indexed K32 GEMV for batched MoE Verify (`m` tokens, `top_k = 8`).
+/// Launch `grid=[sub_k * ceil(n/32), m * 8, 1]`, `block=[warps * 32, 1, 1]`.
+/// ABI: `(x*, experts*, y*, n, k, code_bytes, pk, ids*, stride_bytes: u64, sorted_pair*)`.
+/// `sorted_pair[CtaidY] = p = tok * 8 + slot` groups identical experts contiguously in `grid.y`
+/// so multiple tokens sharing an expert hit L2 cache.
+pub fn build_moe_k32_sorted_indexed_cubin(
+    warps: u32,
+    sub_k: u32,
+    paired: bool,
+    normal_eviction: bool,
+) -> Image {
+    let kind = if paired {
+        K32Output::Paired
+    } else {
+        K32Output::Store
+    };
+    let (mut m, template) = build_k32_variant(warps, sub_k, kind, true, normal_eviction);
+    let dense = dense_instructions(&template);
+    let mut prefix = Code::default();
+    prefix.params(&m, &[2, 4, 6, 19, 20, 24, 21]);
+    assert!(
+        dense.len() > prefix.0.len()
+            && prefix
+                .0
+                .iter()
+                .zip(&dense)
+                .all(
+                    |(expected, actual)| expected.control(actual.decode_control()).unwrap()
+                        == *actual
+                ),
+        "K32 parameter prologue changed"
+    );
+    let suffix = &dense[prefix.0.len()..];
+    m.name = format!(
+        "moe_k32_{}_sorted_w{warps}_s{sub_k}{}",
+        if paired { "paired_swiglu" } else { "down" },
+        if normal_eviction { "_norm" } else { "" }
+    );
+    m.params.extend([
+        KernelParam::ptr("expert_ids"),
+        KernelParam::u64("expert_stride_bytes"),
+        KernelParam::ptr("sorted_pair"),
+    ]);
+    let mut b = Code::default();
+    b.params(&m, &[2, 4, 6, 19, 20, 24, 21, 8, 10, 12]);
+    // R12 = p = sorted_pair[CtaidY] = tok * 8 + slot (note R12:R13 holds 64-bit sorted_pair!)
+    b.read(s2r(14, Special::CtaidY));
+    b.op(mov32i(15, 4));
+    b.op(imad_wide(12, 14, 15, 12));
+    b.read(ldg(12, 12, WORD, GPU));
+    b.op(mov32i(13, 4));
+    // R14 = expert_ids[p]; advance experts pointer R4:5
+    b.op(imad_wide(8, 12, 13, 8));
+    b.read(ldg(14, 8, WORD, GPU));
+    b.op(imad_wide(4, 14, 10, 4));
+    b.op(imad(5, 14, 11, 5));
+    if paired {
+        // src = x + (p >> 3) * k * 4
+        b.op(shr(14, 12, 3));
+        b.op(imad(14, 14, 13, RZ));
+        b.op(imad_wide(2, 14, 20, 2));
+        // dst = y + p * padded_half_n * 4
+        b.op(imad(12, 12, 13, RZ));
+        b.op(shr(14, 19, 1));
+        b.op(iadd_imm(15, 14, 127));
+        b.op(mov32i(16, !127u32));
+        b.op(lop3(15, 15, 16, RZ, 0xc0));
+        b.op(imad_wide(6, 12, 15, 6));
+        b.cmp(0, Compare::Eq, 14, 15);
+        let aligned = b.forward();
+        b.load(s2r(16, Special::CtaidX));
+        b.load(s2r(17, Special::TidX));
+        b.wait();
+        b.cmp(0, Compare::Ne, 16, RZ);
+        let other_tile = b.forward();
+        b.op(iadd3(17, 17, 14, RZ));
+        b.cmp(0, Compare::Lt, 17, 15);
+        b.op(imad_wide(8, 17, 13, 6));
+        b.op(stg(8, RZ, WORD, GPU).pred(0, false));
+        b.land(aligned, 0);
+        b.land(other_tile, 0);
+    } else {
+        // src = mid + p * pk * 4, dst = partials + p * n * 4
+        b.op(imad(12, 12, 13, RZ));
+        b.op(imad_wide(2, 12, 21, 2));
+        b.op(imad_wide(6, 12, 19, 6));
+    }
+    b.0.extend_from_slice(suffix);
+    b.finish(m)
+}
+
 /// N8/W4 indexed K32 with the same arguments and slot strides as the N16
 /// paired SwiGLU or down projection. Launch `[4*ceil(n/32), top_k, 1]`
 /// CTAs, each with 128 threads.
 pub fn build_moe_k32_n8_indexed_cubin(paired: bool) -> Image {
-    indexed(paired, 4)
+    indexed_variant(4, 4, paired, false)
 }
 
 /// ABI (x*, experts*, mid*, n, k, code_bytes, pk, ids*, stride_bytes: u64).
@@ -191,14 +336,14 @@ pub fn build_moe_k32_n8_indexed_cubin(paired: bool) -> Image {
 /// with zeroed padding, ready for the indexed down projection.
 /// Each expert contains one complete paired G128 K32 payload, including scales.
 pub fn build_moe_k32_paired_swiglu_indexed_cubin() -> Image {
-    indexed(true, 2)
+    indexed_variant(4, 2, true, false)
 }
 
 /// ABI (mid*, experts*, partials*, n, k, code_bytes, pk, ids*, stride_bytes: u64).
 /// `n = H`, `k = I`. Launch `[2*ceil(n/32), top_k, 1]`, block `[128,1,1]`.
 /// Each input slot has pk FP32 elements, including padding.
 pub fn build_moe_k32_down_indexed_cubin() -> Image {
-    indexed(false, 2)
+    indexed_variant(4, 2, false, false)
 }
 
 /// ABI (partials*, weights*, y*, h: u32, top_k: u32, shared_output*, shared_gate: f32).
