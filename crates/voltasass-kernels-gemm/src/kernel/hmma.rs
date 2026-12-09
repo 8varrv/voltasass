@@ -1255,9 +1255,7 @@ pub(crate) fn build_hmma_small_m(warps: u16, splits: u32, k32: bool) -> (KernelM
     }
     b.load(s2r(12, Special::TidX), 0);
     b.load(s2r(13, Special::CtaidX), 1);
-    if atomic_reduce {
-        b.load(ctaid_y(43), 2);
-    }
+    b.load(ctaid_y(43), 2);
     for (r, v) in [
         (44, 0x64086408),
         (45, 0x54805480),
@@ -1271,13 +1269,16 @@ pub(crate) fn build_hmma_small_m(warps: u16, splits: u32, k32: bool) -> (KernelM
     for r in 64..96 {
         b.issue(mov32i(r, 0));
     }
-    b.wait(if atomic_reduce { 7 } else { 3 });
+    b.wait(7);
     b.setup(mask(15, 12, 31)); // lane
     b.setup(shr(16, 12, 5)); // warp
     b.setup(mask(17, 15, 16));
     b.setup(shr(17, 17, 2)); // (lane & 16) / 4 (0 or 4)
+    if !atomic_reduce {
+        b.setup(mad(17, 43, 8, 17)); // CtaidY * 8 + (lane & 16) / 4
+    }
     b.setup(mask(18, 15, 3));
-    b.setup(iadd3(18, 18, 17, RZ)); // A fragment row (0..7)
+    b.setup(iadd3(18, 18, 17, RZ)); // A fragment row (CtaidY*8 + 0..7)
     b.compare(1, Compare::Lt, 18, 8); // P1: row < M
     b.setup(imad(19, 18, 10, RZ)); // row * pk
     b.setup(imad_wide(28, 19, 35, 2)); // a_base = a + 2 * row * pk

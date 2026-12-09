@@ -108,22 +108,23 @@ impl Kernels {
         }
     }
 
-    /// Select the optimized small-M (`M <= 8`, `N % 32 == 0`, G128 QPN K16/K32) HMMA
+    /// Select the optimized small-M (`M <= 16`, `N % 32 == 0`, G128 QPN K16/K32) HMMA
     /// kernel when eligible, falling back to the general HMMA kernel otherwise.
     /// Returns `(kernel, grid_x, grid_y, block_x)`.
     pub(super) fn small_m_for(&self, matrix: &Matrix, m: u32) -> (&CudaFunction, u32, u32, u32) {
-        if m <= 8 && matrix.n % 32 == 0 {
+        if m <= 16 && matrix.n % 32 == 0 {
+            let gy = m.div_ceil(8);
             if matrix.decode.is_some() {
                 // V100 sweep: W4S1 wins on 6144x4096; W8S1 wins on 24576x4096 and 4096x12288.
                 if matrix.n / 32 >= 160 && matrix.n < 24576 && matrix.pk <= 4096 {
-                    (&self.gem_small_m_k32_w4, matrix.n / 32, 1, 128)
+                    (&self.gem_small_m_k32_w4, matrix.n / 32, gy, 128)
                 } else {
-                    (&self.gem_small_m_k32_w8, matrix.n / 32, 1, 256)
+                    (&self.gem_small_m_k32_w8, matrix.n / 32, gy, 256)
                 }
             } else if matrix.n / 32 >= 160 && matrix.pk <= 4096 {
-                (&self.gem_small_m_w4, matrix.n / 32, 1, 128)
+                (&self.gem_small_m_w4, matrix.n / 32, gy, 128)
             } else {
-                (&self.gem_small_m_w8, matrix.n / 32, 1, 256)
+                (&self.gem_small_m_w8, matrix.n / 32, gy, 256)
             }
         } else {
             (self.gem_for(matrix), matrix.n.div_ceil(32), m.div_ceil(8), 256)
