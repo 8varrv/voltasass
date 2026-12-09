@@ -449,7 +449,6 @@ pub struct Qwen4Model {
     capacity: usize,
     enabled: bool,
     chunked_gdn: bool,
-    verify_optimized: bool,
     pub tokenizer: Tokenizer,
     pub resident_bytes: usize,
     pub host_ple_bytes: usize,
@@ -464,18 +463,6 @@ impl Qwen4Model {
         capacity: usize,
         mtp: bool,
     ) -> ResultT<Self> {
-        // Read once so a captured verifier always uses the same kernel policy.
-        // `legacy` retains the previous path for paired V100 measurements.
-        let verify_optimized = match std::env::var("VOLTASASS_QWEN4_VERIFY").as_deref() {
-            Ok("optimized") | Err(std::env::VarError::NotPresent) => true,
-            Ok("legacy") => false,
-            _ => {
-                return Err(RuntimeError::InvalidArg(
-                    "VOLTASASS_QWEN4_VERIFY must be optimized or legacy",
-                )
-                .into())
-            }
-        };
         require(
             (1..=2048).contains(&capacity),
             "Qwen4 dense capacity must be 1..=2048",
@@ -529,7 +516,7 @@ impl Qwen4Model {
             ops::dot_rows(64, false),
         ]
         .into_iter()
-        .chain((2..=5).filter(|_| verify_optimized).map(ops::gdn_conv4_sequence))
+        .chain((2..=5).map(ops::gdn_conv4_sequence))
         {
             // Pitches are in FP32 words. A zero shares the parameter across rows.
             let pitches: &[u32] = match k.manifest.name.as_str() {
@@ -620,14 +607,12 @@ impl Qwen4Model {
                         }
                         _ => select_w4a16_qpn_k32_gemv_cubin(key.0, key.1, key.2),
                     };
-                    if verify_optimized
-                        && matches!(
-                            key,
-                            (8192, 256, false)
-                                | (2048, 512, false)
-                                | (512 | 2048, 2048, false)
-                        )
-                    {
+                    if matches!(
+                        key,
+                        (8192, 256, false)
+                            | (2048, 512, false)
+                            | (512 | 2048, 2048, false)
+                    ) {
                         // Keep the production N8/W4 body and reduction order.
                         // HC up reads 256 columns from either a 256- or 260-word row.
                         let pitches = std::iter::once(key.1 as u32)
@@ -746,7 +731,6 @@ impl Qwen4Model {
             capacity,
             enabled: false,
             chunked_gdn: true,
-            verify_optimized,
             tokenizer,
             resident_bytes,
             host_ple_bytes,
@@ -1167,7 +1151,7 @@ impl Qwen4Model {
         let k = w.columns as u32;
         let tiles = n.div_ceil(32);
         let cb = tiles * 32 * k / 2;
-        if self.verify_optimized && (2..=3).contains(&m) && !paired {
+        if (2..=3).contains(&m) && !paired {
             if let Some((f, cfg)) = self.ops.candidate_gem.get(&(w.rows, w.columns, stride)) {
                 // Small projections need enough CTAs to cover the SMs. Unlike the
                 // generic N32 multivec tile, this retains the single-token geometry.
@@ -1175,8 +1159,7 @@ impl Qwen4Model {
                 return launch_grid!(self.e,f,[cfg.grid[0],1,m as u32],cfg.block[0];src,w.buffer.device_ptr(),dst,n,k,cb,k);
             }
         }
-        if self.verify_optimized
-            && (2..=8).contains(&m)
+        if (2..=8).contains(&m)
             && !paired
             && stride == k
             && (w.rows == VOCAB
@@ -1375,32 +1358,20 @@ impl Qwen4Model {
                     // Keep the post-token-0 conv history for rejection. The fused
                     // image processes candidates in order with lane-owned history,
                     // replacing m scalar filters and the snapshot copy with one launch.
-                    if self.verify_optimized {
-                        self.op(
-                            &format!("qwen4_gdn_conv4_tape_{m}"),
-                            &[
-                                first.input,
-                                w["ssm_conv1d.weight"].buffer.device_ptr(),
-                                state.device_ptr() + (STATE * 4) as u64,
-                                first.params,
-                                w["ssm_a"].buffer.device_ptr(),
-                                w["ssm_dt.bias"].buffer.device_ptr(),
-                                first.gates,
-                                first.q,
-                                b.before_conv[i - i / 4].device_ptr(),
-                            ],
-                        )?;
-                    } else {
-                        self.filter_gdn(&first, w, state)?;
-                        self.copy_words(
+                    self.op(
+                        &format!("qwen4_gdn_conv4_tape_{m}"),
+                        &[
+                            first.input,
+                            w["ssm_conv1d.weight"].buffer.device_ptr(),
                             state.device_ptr() + (STATE * 4) as u64,
+                            first.params,
+                            w["ssm_a"].buffer.device_ptr(),
+                            w["ssm_dt.bias"].buffer.device_ptr(),
+                            first.gates,
+                            first.q,
                             b.before_conv[i - i / 4].device_ptr(),
-                            CONV_HISTORY as u32,
-                        )?;
-                        for j in 1..m {
-                            self.filter_gdn(&b.gdn_row(i, j), w, state)?;
-                        }
-                    }
+                        ],
+                    )?;
                     self.gdn_sequence_commit1(b, i, m, state)?;
                     self.ops.point["qwen4_gdn_output_norm_batch"].run_rows(
                         &self.e,
