@@ -198,10 +198,44 @@ pub fn run_w4a16_qpn_hmma_small_m(
     warps: u16,
     splits: u32,
 ) -> Result<(Vec<f32>, f64), RuntimeError> {
+    run_hmma_small_m(ctx, stream, vpack, a, m, warps, splits, false)
+}
+
+/// Explicit K32 small-M (M <= 8) HMMA.884 launcher for hardware tuning / atomic split-K.
+pub fn run_w4a16_qpn_k32_hmma_small_m(
+    ctx: &CudaContext,
+    stream: &CudaStream,
+    vpack: &Vpack,
+    a: &[u16],
+    m: usize,
+    warps: u16,
+    splits: u32,
+) -> Result<(Vec<f32>, f64), RuntimeError> {
+    run_hmma_small_m(ctx, stream, vpack, a, m, warps, splits, true)
+}
+
+fn run_hmma_small_m(
+    ctx: &CudaContext,
+    stream: &CudaStream,
+    vpack: &Vpack,
+    a: &[u16],
+    m: usize,
+    warps: u16,
+    splits: u32,
+    k32: bool,
+) -> Result<(Vec<f32>, f64), RuntimeError> {
     let manifest = vpack.manifest();
     let [n, k] = manifest.logical_shape;
     let pk = manifest.physical_shape[1];
-    if manifest.layout_id != QPN_LAYOUT
+    let valid_layout = if k32 {
+        matches!(
+            manifest.layout_id,
+            voltasass_pack::QPN_K32_LAYOUT | voltasass_pack::PAIRED_K32_LAYOUT
+        )
+    } else {
+        matches!(manifest.layout_id, QPN_LAYOUT | PAIRED_LAYOUT)
+    };
+    if !valid_layout
         || manifest.group_size != 128
         || m == 0
         || m > 8
@@ -227,7 +261,7 @@ pub fn run_w4a16_qpn_hmma_small_m(
         .ok_or_else(size_err)?;
     let bytes = u32::try_from(manifest.code_bytes).map_err(|_| size_err())?;
     stream::check_context(ctx, stream)?;
-    let (spec, image) = kernel::build_hmma_small_m(warps, splits, false);
+    let (spec, image) = kernel::build_hmma_small_m(warps, splits, k32);
     let module = unsafe { ctx.load_trusted_cubin(&image)? };
     let f = module.get_function(&spec.name)?;
     let mut da = ctx.alloc(apad * 2)?;

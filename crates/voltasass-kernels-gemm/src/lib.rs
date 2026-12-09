@@ -7,11 +7,14 @@ mod moe;
 pub use moe::*;
 pub use batched::{
     build_w4a16_qpn_k32_hmma_compensated_cubin, build_w4a16_qpn_k32_hmma_cubin,
-    run_w4a16_qpn_hmma_gemm,
-    run_w4a16_qpn_hmma_small_m, run_w4a16_qpn_k32_hmma_gemm,
+    run_w4a16_qpn_hmma_gemm, run_w4a16_qpn_hmma_small_m, run_w4a16_qpn_k32_hmma_gemm,
+    run_w4a16_qpn_k32_hmma_small_m,
 };
 use kernel::Epilogue;
-pub use kernel::{build_w4a16_qpn_hmma_gemm_cubin, build_w4a16_qpn_hmma_small_m_cubin};
+pub use kernel::{
+    build_w4a16_qpn_hmma_gemm_cubin, build_w4a16_qpn_hmma_small_m_cubin,
+    build_w4a16_qpn_k32_hmma_small_m_compensated_cubin, build_w4a16_qpn_k32_hmma_small_m_cubin,
+};
 mod sm70_ext;
 mod stream;
 pub use kernel::{

@@ -15,7 +15,7 @@ use std::{
 use voltasass_kernels_attn::SplitKvD256DevLenRunner;
 use voltasass_kernels_gemm::{
     build_w4a16_qpn_k32_gemv_add_cubin, build_w4a16_qpn_k32_hmma_cubin,
-    select_w4a16_qpn_k32_gemv_cubin, GemvLaunchConfig,
+    build_w4a16_qpn_k32_hmma_small_m_cubin, select_w4a16_qpn_k32_gemv_cubin, GemvLaunchConfig,
 };
 #[path = "hybrid_ops.rs"]
 pub(super) mod ops;
@@ -111,6 +111,8 @@ impl Projection {
 }
 struct Ops {
     hmma: CudaFunction,
+    hmma_small_m_w4: CudaFunction,
+    hmma_small_m_w8: CudaFunction,
     attention: SplitKvD256DevLenRunner,
     splits: u32,
     gdn_input: Projection,
@@ -261,6 +263,8 @@ impl HybridModel {
             .clamp(2, 32);
         let ops = Ops {
             hmma: load(build_w4a16_qpn_k32_hmma_cubin())?,
+            hmma_small_m_w4: load(build_w4a16_qpn_k32_hmma_small_m_cubin(4, 1))?,
+            hmma_small_m_w8: load(build_w4a16_qpn_k32_hmma_small_m_cubin(8, 1))?,
             attention: SplitKvD256DevLenRunner::new_fixed_g6(&ctx, capacity as u32, splits, true)?,
             splits,
             gdn_input: projection(select_w4a16_qpn_k32_gemv_cubin(16480, H, false))?,
@@ -396,6 +400,14 @@ impl HybridModel {
             [w.k, 0],
             [w.pk, 0],
         )?;
+        if m <= 8 && w.n % 32 == 0 {
+            let (f, block) = if matches!(w.n, 16480 | 248320) && w.pk <= 5120 {
+                (&self.ops.hmma_small_m_w4, 128)
+            } else {
+                (&self.ops.hmma_small_m_w8, 256)
+            };
+            return launch_grid!(e,f,[w.n / 32,1,1],block;half,w.data.device_ptr(),dst,m,w.n,w.pk,w.code_bytes);
+        }
         launch_grid!(e,self.ops.hmma,[w.n.div_ceil(32),m.div_ceil(8),1],256;half,w.data.device_ptr(),dst,m,w.n,w.pk,w.code_bytes)
     }
 

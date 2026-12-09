@@ -897,6 +897,313 @@ pub fn build_w4a16_qpn_hmma_small_m_cubin(warps: u16, splits: u32) -> (KernelMan
     build_hmma_small_m(warps, splits, false)
 }
 
+/// Public builder for the optimized K32 small-M (`M <= 8`, `N % 32 == 0`) HMMA.884 kernel.
+/// Works on both plain (`QPN_K32_LAYOUT`) and paired (`PAIRED_K32_LAYOUT`) G128 K32 weights.
+/// Grid: `(N / 32, splits, 1)`, block: `(warps * 32, 1, 1)`.
+/// When `splits > 1`, uses `RED.E.ADD.F32.FTZ.RN` and requires caller to zero `c[0..M*N]`.
+pub fn build_w4a16_qpn_k32_hmma_small_m_cubin(warps: u16, splits: u32) -> (KernelManifest, Vec<u8>) {
+    build_hmma_small_m(warps, splits, true)
+}
+
+/// Public builder for the FP32-compensated K32 small-M (`M <= 8`, `N % 32 == 0`) HMMA.884
+/// kernel. Input `a` contains two contiguous `[M, pk]` FP16 planes (rounded input and
+/// residual). Keeps full cross-G128 weight prefetching and applies each G128 group scale
+/// once in FP32 after accumulating all 8 K16 panels.
+/// Grid: `(N / 32, 1, 1)`, block: `(warps * 32, 1, 1)`.
+pub fn build_w4a16_qpn_k32_hmma_small_m_compensated_cubin(warps: u16) -> (KernelManifest, Vec<u8>) {
+    build_hmma_small_m_compensated(warps, true)
+}
+
+fn build_hmma_small_m_compensated(warps: u16, k32: bool) -> (KernelManifest, Vec<u8>) {
+    assert!(matches!(warps, 1 | 2 | 4 | 8 | 16));
+    let m = KernelManifest {
+        name: "w4a16_qpn_k32_hmma_small_m_compensated".into(),
+        params: vec![
+            KernelParam::ptr("a"),
+            KernelParam::ptr("payload"),
+            KernelParam::ptr("c"),
+            KernelParam::u32("m"),
+            KernelParam::u32("n"),
+            KernelParam::u32("pk"),
+            KernelParam::u32("code_bytes"),
+        ],
+        reg_count: 114,
+        static_shared_bytes: if warps > 1 {
+            1024 * u32::from(warps)
+        } else {
+            0
+        },
+        dynamic_shared_bytes: 0,
+        named_barriers: u32::from(warps > 1),
+        max_threads_per_block: u32::from(warps) * 32,
+    };
+    let mut b = Code::default();
+    for ((off, size), r) in layout_kernel_params(&m.params)
+        .0
+        .into_iter()
+        .zip([2, 4, 6, 8, 9, 10, 11])
+    {
+        let off = (PARAM_CBANK_BASE + off) as u16;
+        b.issue(mov_cbank(r, off));
+        if size == 8 {
+            b.issue(mov_cbank(r + 1, off + 4));
+        }
+    }
+    b.load(s2r(12, Special::TidX), 0);
+    b.load(s2r(13, Special::CtaidX), 1);
+    for (r, v) in [
+        (44, 0x64086408),
+        (45, 0x54805480),
+        (34, 1),
+        (35, 2),
+        (47, 16),
+    ] {
+        b.issue(mov32i(r, v));
+    }
+    for r in 64..96 {
+        b.issue(mov32i(r, 0));
+    }
+    b.wait(3);
+    b.setup(mask(15, 12, 31)); // lane
+    b.setup(shr(16, 12, 5)); // warp
+    b.setup(mask(17, 15, 16));
+    b.setup(shr(17, 17, 2)); // (lane & 16) / 4
+    b.setup(mask(18, 15, 3));
+    b.setup(iadd3(18, 18, 17, RZ)); // A fragment row (0..7)
+    b.compare(1, Compare::Lt, 18, 8); // P1: row < M
+    b.setup(imad(19, 18, 10, RZ)); // row * pk
+    b.setup(imad_wide(28, 19, 35, 2)); // a_hi_base = a + 2 * row * pk
+    b.setup(imad(19, 8, 10, RZ)); // m * pk
+    b.setup(imad_wide(36, 19, 35, 28)); // a_lo_base = a_hi_base + 2 * m * pk
+
+    // R24:R25 = tile + lane code base; R26:R27 = tile + lane scale base.
+    b.setup(imad(18, 13, 10, RZ)); // tile * pk
+    b.setup(mad(19, 15, if k32 { 16 } else { 8 }, RZ));
+    b.setup(mad(19, 18, 16, 19));
+    b.setup(imad_wide(24, 19, 34, 4)); // code_base
+    b.setup(shr(18, 18, 1));
+    b.setup(iadd3(18, 18, 15, 15));
+    b.setup(imad_wide(26, 11, 34, 4));
+    b.setup(imad_wide(26, 18, 34, 26)); // scale_base
+
+    let stride = (128 * u32::from(warps)) as i32;
+    b.setup(mad(20, 16, 128, RZ));
+
+    // Tile-based G128 XOR permutation mask.
+    b.setup(iadd_imm(22, 10, -1));
+    b.setup(lop3(22, 10, 22, RZ, 0x3c));
+    b.setup(shr(22, 22, 1));
+    b.setup(mad(19, 13, 128, RZ));
+    b.setup(lop3(22, 22, 19, RZ, 0xc0));
+    b.setup(lop3(23, 20, 22, RZ, 0x3c)); // phys_k
+
+    for (r, v) in [
+        (2, 0x000f000f),
+        (3, 0x00f000f0),
+        (4, 0x64006400),
+        (5, 0x54005400),
+    ] {
+        b.issue(mov32i(r, v));
+    }
+
+    b.compare(0, Compare::Ge, 20, 10);
+    let empty = b.placeholder();
+
+    // Pre-issue all 8 K16 weight panels.
+    b.setup(imad_wide(30, 23, 47, 24));
+    for p in 0..8u8 {
+        b.load(
+            ldg_offset(96 + 2 * p, 30, Width::B64, panel_offset(p, k32)),
+            p % 2,
+        );
+    }
+
+    let fetch_a_plane = |b: &mut Code, dst_base: u8, ptr_reg: u8, p: u8, sb: u8| {
+        for h in 0..2u8 {
+            let mut load = ldg_offset(
+                dst_base + 4 * h,
+                ptr_reg,
+                Width::B128,
+                u16::from(p) * 32 + u16::from(h) * 16,
+            )
+            .pred(1, false);
+            load.hi = (load.hi & !0xe000) | 0x6000;
+            b.load(load, sb);
+        }
+    };
+
+    let top = b.pos();
+    b.sched(imad_wide(48, 23, 35, 28), 1, 7, 0); // a_hi_ptr
+    b.sched(imad_wide(38, 23, 35, 36), 1, 7, 0); // a_lo_ptr
+    b.sched(shr(18, 23, 1), 1, 7, 0); // phys_k / 2
+    b.sched(iadd_imm(21, 20, stride), 4, 7, 0); // next_k
+    b.sched(imad_wide(32, 18, 34, 26), 1, 7, 0); // scale_ptr
+    b.sched(isetp_u32(6, Compare::Lt, 21, 10), 1, 7, 0); // P6: next_k < pk
+    b.sched(lop3(23, 21, 22, RZ, 0x3c), 4, 7, 0); // next_phys_k
+    b.load(ldg_u16(42, 32), 2); // scale on SB2
+
+    for p in 0..8u8 {
+        fetch_a_plane(&mut b, 64, 48, p, 4); // a_hi on SB4
+        fetch_a_plane(&mut b, 72, 38, p, 5); // a_lo on SB5
+
+        let bank = p % 2;
+        let code = 96 + 2 * p;
+        let code_wait = if p < 2 { 1 << p } else { 0 };
+        b.sched(shr(40, code, 8), 1, 7, code_wait);
+        if p == 0 {
+            b.sched(shr(41, code + 1, 8), 1, 7, 0);
+            b.sched(imad_wide(30, 23, 47, 24), 1, 7, 0);
+        } else {
+            b.sched(shr(41, code + 1, 8), 2, 7, 0);
+        }
+        for j in 0..8u8 {
+            let src = if j % 4 < 2 { code + j / 4 } else { 40 + j / 4 };
+            let reuse = u8::from(j % 2 == 0);
+            b.sched_reuse(
+                lop3(56 + j, src, 2 + j % 2, 4 + j % 2, 0xea),
+                1,
+                7,
+                0,
+                reuse,
+            );
+        }
+        for j in 0..8u8 {
+            b.issue(packed(0x8000_0000_0000_7230, 56 + j, 56 + j, 44 + j % 2));
+        }
+
+        if p == 0 {
+            // Distribute the single G128 FP32 scale across accumulator lanes once per G128.
+            b.sched(half_to_float(52, 42), 8, 7, 4); // wait SB2
+            b.load(shuffle_bfly(53, 52, 1), 2);
+            b.wait(4);
+            b.setup(mask(50, 15, 1));
+            b.compare(2, Compare::Eq, 50, RZ);
+            b.setup(mov(50, 52));
+            b.setup(mov(52, 53).pred(2, true));
+            b.setup(mov(53, 50).pred(2, true));
+            b.load(shuffle_bfly(54, 52, 16), 2);
+            b.load(shuffle_bfly(55, 53, 16), 2);
+            b.wait(4);
+            b.setup(mask(50, 15, 16));
+            b.compare(2, Compare::Eq, 50, RZ);
+            for i in 0..2u8 {
+                b.setup(mov(51, 52 + i));
+                b.setup(mov(52 + i, 54 + i).pred(2, true));
+                b.setup(mov(54 + i, 51).pred(2, true));
+            }
+        }
+
+        for (pass, (a_base, sb_wait)) in [(64u8, 16u8), (72u8, 32u8)].into_iter().enumerate() {
+            for k4 in 0..4u8 {
+                for s in 0..4u8 {
+                    let d = 88 + 2 * s;
+                    let add = if p == 0 && pass == 0 && k4 == 0 { RZ } else { d };
+                    let wait_mask = if k4 == 0 && s == 0 { sb_wait } else { 0 };
+                    let ctrl = ControlCode {
+                        stall: 2,
+                        write_sb: if s == 3 { 3 } else { 7 },
+                        wait_mask,
+                        reuse_or_mark: voltasass_core::ReuseOrMark::Reuse(
+                            u8::from(s < 3) | (u8::from(s < 3) << 1),
+                        ),
+                        ..Default::default()
+                    };
+                    let mut i = hmma884(s, d, a_base + 2 * k4, 56 + 2 * k4, add)
+                        .control(ctrl)
+                        .unwrap();
+                    i.hi |= 1 << 45;
+                    b.0.push(i);
+                }
+                b.wait(8);
+            }
+        }
+
+        // Refill this panel's code registers for the next G128.
+        b.load(
+            ldg_hint(
+                code,
+                30,
+                Width::B64,
+                Scope::Gpu,
+                i32::from(panel_offset(p, k32)),
+                CacheHint::EvictFirst,
+            )
+            .pred(6, false),
+            bank,
+        );
+    }
+
+    // Apply the G128 FP32 scale once per G128 group into R80..R87.
+    for i in 0..8u8 {
+        let scale = 52 + (i & 1) + ((i & 4) >> 1);
+        b.sched(ffma(80 + i, 88 + i, scale, 80 + i), 1, 7, 0);
+    }
+
+    b.sched(mov(20, 21), 1, 7, 0);
+    let back = b.placeholder();
+    b.patch(back, top, 6);
+
+    b.patch(empty, b.pos(), 0);
+
+    let out_base = if warps > 1 {
+        b.sched(nop(), 6, 7, 0);
+        b.setup(mad(18, 12, 16, RZ));
+        b.setup(mad(18, 16, 512, 18));
+        store(&mut b, shared4(false, 80, 18, 0));
+        store(&mut b, shared4(false, 84, 18, 512));
+        b.sched(bar_sync(), 5, 7, 4);
+        b.compare(0, Compare::Ne, 16, RZ);
+        b.setup(exit().pred(0, false));
+        b.setup(mad(18, 15, 16, RZ));
+        b.load(shared4(true, 64, 18, 0), 0);
+        b.load(shared4(true, 68, 18, 512), 1);
+        b.wait(3);
+        for base in (1..warps).step_by(4) {
+            let count = (warps - base).min(4) as u8;
+            for j in 0..count {
+                let w = base + u16::from(j);
+                b.load(shared4(true, 32 + j * 8, 18, 1024 * w), 0);
+                b.load(shared4(true, 36 + j * 8, 18, 1024 * w + 512), 1);
+            }
+            b.wait(3);
+            for j in 0..count {
+                for i in 0..8u8 {
+                    b.issue(fadd(64 + i, 64 + i, 32 + j * 8 + i));
+                }
+            }
+        }
+        b.sched(nop(), 6, 7, 0);
+        64u8
+    } else {
+        b.sched(nop(), 6, 7, 0);
+        80u8
+    };
+
+    b.setup(mask(18, 15, 1));
+    b.setup(iadd3(17, 17, 18, RZ)); // C base row
+    b.setup(mask(18, 15, 12));
+    b.setup(mask(19, 15, 2));
+    b.setup(mad(19, 18, 2, 19));
+    b.setup(mad(19, 13, 32, 19)); // C base col
+    b.setup(mov32i(46, 4));
+    for pair in 0..2u8 {
+        b.setup(iadd_imm(20, 17, i32::from(pair) * 2));
+        b.compare(1, Compare::Lt, 20, 8);
+        b.setup(imad(20, 20, 9, 19));
+        b.setup(imad_wide(30, 20, 46, 6));
+        for half in 0..2u8 {
+            let mut i =
+                stg(30, out_base + pair * 2 + half * 4, Width::B64, Scope::Gpu).pred(1, false);
+            i.lo |= u64::from(half) * 16 << 40;
+            store(&mut b, i);
+        }
+        b.wait(4);
+    }
+    b.setup(exit());
+    let image = emit_cubin(&m, &b.0);
+    (m, image)
+}
+
 /// Optimized small-M (M <= 8) HMMA.884 kernel with full cross-G128 weight
 /// prefetching (8 x LDG.E.64.EF in flight), 2-bank accumulator folding (zero
 /// inner-loop HMMA wait barriers), tile-based G128 XOR permutation, and
@@ -1310,6 +1617,34 @@ fn disassemble_layout(k32: bool) {
                     .count(),
                 8 * 4
             );
+        }
+    }
+    if k32 {
+        for w in [4u16, 8] {
+            let (_, image) = build_w4a16_qpn_k32_hmma_small_m_compensated_cubin(w);
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("hmma-small-comp-w{w}-{}.cubin", std::process::id()));
+            std::fs::write(&path, image).unwrap();
+            let out = std::process::Command::new("cuobjdump")
+                .args(["-elf", "-sass"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            std::fs::remove_file(path).unwrap();
+            assert!(
+                out.status.success() && out.stderr.is_empty(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(text.contains("LDG.E.EF.64.GPU") && text.contains("SHFL.BFLY"));
+            for step in 0..4 {
+                assert_eq!(
+                    text.matches(&format!("HMMA.884.F32.F32.STEP{step}"))
+                        .count(),
+                    8 * 4 * 2
+                );
+            }
         }
     }
 }

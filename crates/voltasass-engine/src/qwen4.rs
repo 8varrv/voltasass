@@ -178,7 +178,7 @@ impl VerifyBatch {
             params: ctx.alloc(30 * m * 64 * 4)?,
             gdn_q: ctx.alloc(30 * m * 8192 * 4)?,
             gdn_gates: ctx.alloc(30 * m * 64 * 4)?,
-            half: ctx.alloc(m * H * 4)?,
+            half: ctx.alloc(m * H * 8)?,
             host_ple: PinnedUpload::new(ctx, m * H * 4)?,
             host_step: PinnedUpload::new(ctx, m * 70 * 4)?,
             m,
@@ -208,6 +208,8 @@ struct Kernels {
     candidate_gem: HashMap<(usize, usize, u32), (CudaFunction, GemvLaunchConfig)>,
     multivec: Vec<[CudaFunction; 4]>,
     hmma: CudaFunction,
+    hmma_small_m_w4: CudaFunction,
+    hmma_small_m_w8: CudaFunction,
     router_logits: CudaFunction,
     router_topk: CudaFunction,
     candidate_experts: [CudaFunction; 4],
@@ -632,6 +634,12 @@ impl Qwen4Model {
                 })
                 .collect::<R<_>>()?,
             hmma: load(voltasass_kernels_gemm::build_w4a16_qpn_k32_hmma_compensated_cubin())?,
+            hmma_small_m_w4: load(
+                voltasass_kernels_gemm::build_w4a16_qpn_k32_hmma_small_m_compensated_cubin(4),
+            )?,
+            hmma_small_m_w8: load(
+                voltasass_kernels_gemm::build_w4a16_qpn_k32_hmma_small_m_compensated_cubin(8),
+            )?,
             router_logits: load(build_qwen4_router_shared_gate_cubin())?,
             router_topk: load(build_moe_softmax_topk_f32_cubin(256, 8))?,
             candidate_experts: [
@@ -1108,6 +1116,38 @@ impl Qwen4Model {
                 // The image offsets x by `stride`; k and pk still describe weights.
                 return launch_grid!(self.e,f,[cfg.grid[0],1,m as u32],cfg.block[0];src,w.buffer.device_ptr(),dst,n,k,cb,k);
             }
+        }
+        if self.verify_optimized
+            && (2..=8).contains(&m)
+            && !paired
+            && stride == k
+            && (w.rows == VOCAB
+                || w.rows == 12288
+                || (m >= 3 && w.rows == 2048 && w.columns == 4096)
+                || (m >= 4 && w.rows == 4096 && w.columns == 2048))
+        {
+            let half = b.half.device_ptr();
+            for (f, to) in [
+                (&self.e.batch.half, half),
+                (&self.e.batch.tail, half + (m * w.columns * 2) as u64),
+            ] {
+                prefill::layout(
+                    &self.e,
+                    f,
+                    src,
+                    to,
+                    [0; 2],
+                    [k, m as u32, 1],
+                    [stride, 0],
+                    [k, 0],
+                )?;
+            }
+            let (f, block) = if w.rows == VOCAB {
+                (&self.ops.hmma_small_m_w4, 128)
+            } else {
+                (&self.ops.hmma_small_m_w8, 256)
+            };
+            return launch_grid!(self.e,f,[tiles,1,1],block;half,w.buffer.device_ptr(),dst,m as u32,n,k,cb);
         }
         if m >= 4 && (w.rows == VOCAB || w.rows == 12288) {
             let half = b.half.device_ptr();
@@ -1610,6 +1650,26 @@ impl Qwen4Model {
                 [k, 0],
                 [k, 0],
             )?;
+        }
+        if (1..=8).contains(&m) && n % 32 == 0 {
+            let (f, block) = if w.rows == VOCAB {
+                (&self.ops.hmma_small_m_w4, 128)
+            } else {
+                (&self.ops.hmma_small_m_w8, 256)
+            };
+            return launch_grid!(
+                self.e,
+                f,
+                [tiles, 1, 1],
+                block;
+                half_ptr,
+                w.buffer.device_ptr(),
+                dst,
+                m as u32,
+                n,
+                k,
+                cb
+            );
         }
         launch_grid!(
             self.e,

@@ -7,7 +7,10 @@ use voltasass_toolchain::{cubin::emit_cubin, isa::*};
 pub(crate) mod hmma;
 pub(crate) mod multivec;
 pub(crate) use hmma::{build_hmma, build_hmma_small_m, build_hmma_tiled, select_hmma};
-pub use hmma::{build_w4a16_qpn_hmma_gemm_cubin, build_w4a16_qpn_hmma_small_m_cubin};
+pub use hmma::{
+    build_w4a16_qpn_hmma_gemm_cubin, build_w4a16_qpn_hmma_small_m_cubin,
+    build_w4a16_qpn_k32_hmma_small_m_compensated_cubin, build_w4a16_qpn_k32_hmma_small_m_cubin,
+};
 
 const NIBBLE_MASKS: [u32; 2] = [0x000f000f, 0x00f000f0];
 
