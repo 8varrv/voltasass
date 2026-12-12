@@ -440,7 +440,7 @@ def _proc_has_exited(proc: Any) -> bool:
     # Real Popen.poll() returns None while running and an int exit code
     # afterwards.  Treat only an int as "exited" so loose fakes/mocks
     # whose poll() returns a non-int sentinel count as still running.
-    return isinstance(result, int) and not isinstance(result, bool) or isinstance(result, bool)
+    return isinstance(result, int)
 
 
 def _proc_is_running(proc: Any) -> bool:
@@ -985,6 +985,12 @@ class ServerManager:
         entry = next((m for m in entries if m.get("id") == model_id), None)
 
         argv: list[str] = [str(exe), "--host", str(host), "--port", str(int(port)), "--graph"]
+        max_seq = os.environ.get("VOLTASASS_MAX_SEQ", "16384").strip()
+        if max_seq and max_seq != "0":
+            argv.extend(["--max-seq", max_seq])
+        kv_format = os.environ.get("VOLTASASS_KV_FORMAT", "").strip()
+        if kv_format:
+            argv.extend(["--kv-format", kv_format])
         path_value = entry.get("path") if entry else None
         kind = str(entry.get("kind") or "") if entry else ""
         if path_value and (kind == "gguf" or str(path_value).lower().endswith(".gguf")):
