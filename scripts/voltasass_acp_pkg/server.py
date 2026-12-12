@@ -747,6 +747,8 @@ async def stream_chat_completion(
     worker_error: BaseException | None = None
     stream_error: str | None = None
     cancelled = False
+    t_first_token: float | None = None
+    t_last_token: float | None = None
 
     async def emit_thought(text: str) -> None:
         if not text:
@@ -772,6 +774,12 @@ async def stream_chat_completion(
                 await emit_text(chunk)
 
     async def process_delta(delta: dict[str, Any]) -> None:
+        nonlocal t_first_token, t_last_token
+        if delta.get("reasoning_content") or delta.get("reasoning") or delta.get("content") or delta.get("tool_calls"):
+            now_t = time.monotonic()
+            if t_first_token is None:
+                t_first_token = now_t
+            t_last_token = now_t
         reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
         if reasoning:
             await emit_thought(_content_to_text(reasoning))
@@ -933,6 +941,9 @@ async def stream_chat_completion(
         "tool_calls": assembled,
         "usage": dict(usage),
         "cancelled": cancelled,
+        "decode_seconds": round(max(0.0, t_last_token - t_first_token), 4)
+        if (t_first_token is not None and t_last_token is not None and t_last_token > t_first_token)
+        else 0.0,
     }
 
 

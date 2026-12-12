@@ -347,13 +347,14 @@ def _kill_windows_process_tree(pid: int) -> bool:
             order.append(current)
             stack.extend(children.get(current, []))
 
-        terminated = False
+        root_terminated = False
         for target_pid in reversed(order):
             handle = kernel32.OpenProcess(0x0001, False, target_pid)  # PROCESS_TERMINATE
             if handle:
                 try:
                     kernel32.TerminateProcess(ctypes.c_void_p(handle), 1)
-                    terminated = True
+                    if target_pid == int(pid):
+                        root_terminated = True
                 except Exception:
                     pass
                 finally:
@@ -361,7 +362,7 @@ def _kill_windows_process_tree(pid: int) -> bool:
                         kernel32.CloseHandle(ctypes.c_void_p(handle))
                     except Exception:
                         pass
-        return terminated
+        return root_terminated
     except Exception:
         return False
 

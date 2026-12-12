@@ -358,7 +358,7 @@ def _usage_tuple(source: Any) -> tuple[int, int, int]:
 
 def _normalize_completion(result: Any) -> dict[str, Any]:
     """Return {content, reasoning, tool_calls(raw list), usage tuple, cancelled}."""
-    empty: dict[str, Any] = {"content": "", "reasoning": "", "tool_calls": [], "usage": (0, 0, 0), "cancelled": False}
+    empty: dict[str, Any] = {"content": "", "reasoning": "", "tool_calls": [], "usage": (0, 0, 0), "cancelled": False, "decode_seconds": 0.0}
     if result is None:
         return empty
     if isinstance(result, str):
@@ -411,7 +411,7 @@ def _normalize_completion(result: Any) -> dict[str, Any]:
         if not isinstance(tool_calls, list):
             tool_calls = []
         cancelled = bool(result.get("cancelled") or msg.get("cancelled"))
-        return {"content": content, "reasoning": reasoning, "tool_calls": tool_calls, "usage": usage, "cancelled": cancelled}
+        return {"content": content, "reasoning": reasoning, "tool_calls": tool_calls, "usage": usage, "cancelled": cancelled, "decode_seconds": float(result.get("decode_seconds") or 0.0)}
     # Object with attributes (type-checked, so mocks auto-attrs don't leak).
     content = _text_from_content(getattr(result, "content", None))
     reasoning_attr = getattr(result, "reasoning_content", None) or getattr(result, "reasoning", None)
@@ -1725,6 +1725,7 @@ class VoltaSassAcpAgent:
         max_turns = max(1, _env_int("VOLTASASS_MAX_TURNS", 16))
         total_input = 0
         total_output = 0
+        total_decode_seconds = 0.0
         stop_reason = "end_turn"
         task_cancelled = False
 
@@ -1813,9 +1814,13 @@ class VoltaSassAcpAgent:
                     break
 
                 normalized = _normalize_completion(raw_result)
+                if normalized.get("cancelled") or cancel.is_set():
+                    stop_reason = "cancelled"
+                    break
                 u_in, u_out, u_total = normalized["usage"]
                 total_input += u_in
                 total_output += u_out
+                total_decode_seconds += float(normalized.get("decode_seconds") or 0.0)
                 # u_total ignored; computed at the end.
 
                 raw_content: str = normalized["content"] or ""
@@ -2080,7 +2085,7 @@ class VoltaSassAcpAgent:
             self._save_session(session_id)
 
         _ = task_cancelled
-        return {
+        result_payload: dict[str, Any] = {
             "stopReason": stop_reason,
             "usage": {
                 "inputTokens": int(total_input),
@@ -2088,6 +2093,9 @@ class VoltaSassAcpAgent:
                 "totalTokens": int(total_input + total_output),
             },
         }
+        if total_decode_seconds > 0:
+            result_payload["_meta"] = {"decodeSeconds": round(total_decode_seconds, 4)}
+        return result_payload
 
     # -- shutdown -----------------------------------------------------------------------------
 
