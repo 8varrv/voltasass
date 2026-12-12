@@ -1,7 +1,4 @@
-#[path = "../src/prod_middleware.rs"]
-mod prod_middleware;
-
-use prod_middleware::{
+use voltasass_server::prod_middleware::{
     anthropic_to_openai_request, anthropic_to_openai_response, constant_time_eq,
     openai_to_anthropic_request, openai_to_anthropic_response, parse_anthropic_request,
     AnthropicContentBlock, AnthropicSseTranslator, AnthropicToolChoice, AuthConfig, AuthDecision,

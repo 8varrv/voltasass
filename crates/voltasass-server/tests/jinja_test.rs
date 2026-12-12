@@ -1,7 +1,4 @@
-#[path = "../src/jinja.rs"]
-mod jinja;
-
-use jinja::{
+use voltasass_server::jinja::{
     extract_chat_template_from_tokenizer_config, render, render_chat_template, ChatTemplateContext,
     JinjaError, JinjaValue,
 };
