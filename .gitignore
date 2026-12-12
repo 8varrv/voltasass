@@ -30,3 +30,8 @@ Thumbs.db
 *.swp
 .vscode/
 .idea/
+
+# VoltaSASS ACP agent runtime state and Python bytecode
+.voltasass-acp/
+__pycache__/
+*.pyc
